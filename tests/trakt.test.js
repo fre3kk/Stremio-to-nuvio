@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { encodeWatched } from '../js/bitfield.js';
 import { describeChange } from '../js/changes.js';
-import { buildStremioChanges, planCopy } from '../js/migrate.js';
-import { titleKey, TraktClient, traktRows } from '../js/trakt.js';
+import { applyToTrakt, buildStremioChanges, planCopy } from '../js/migrate.js';
+import { titleKey } from '../js/plan.js';
+import { TraktClient } from '../js/trakt.js';
+import { traktRows } from '../js/trakt-plan.js';
 
 const DAY = '2026-03-04T20:00:00.000Z';
 const LATER = '2026-03-05T20:00:00.000Z';
@@ -24,6 +26,8 @@ const trakt = (changes = {}) => ({
   shows: [{ last_watched_at: LATER, show, seasons: [{ number: 1, episodes: [{ number: 2, last_watched_at: LATER }, { number: 1, last_watched_at: DAY }] }] }],
   playback: [{ progress: 25, paused_at: LATER, type: 'episode', show, episode: { season: 1, number: 3, runtime: 40 } }],
   stats: { movies: { watched: 1 }, episodes: { watched: 2 } },
+  watchlistLimit: null,
+  receipts: { sent: new Set(), unknown: new Set(), unconfirmed: 0, interrupted: false },
   ...changes,
 });
 const nuvio = (changes = {}) => ({ library: [], watched: [], progress: [], addons: [], sharesAddons: false, ...changes });
@@ -163,4 +167,162 @@ test('declined, expired and cancelled codes end the wait', async (t) => {
   status = 410;
   await assert.rejects(TraktClient.waitForLink(link(), signal), /expired/);
   assert.equal(await TraktClient.waitForLink(link(), AbortSignal.abort()), null);
+});
+
+// ---------------------------------------------------------------------------------------------------
+// To Trakt
+
+const emptyTrakt = (changes = {}) => trakt({ watchlist: [], movies: [], shows: [], playback: [], stats: null, ...changes });
+const series = async (id, flags, state = {}) => ({
+  _id: id, name: 'Show', type: 'series', removed: false, temp: false, _ctime: DAY, _mtime: LATER,
+  state: { watched: await encodeWatched(flags, videos.map((video) => video.id)), timesWatched: 1, lastWatched: LATER, timeOffset: 0, duration: 0, video_id: null, ...state },
+});
+const movie = (id, state = {}, rest = {}) => ({ _id: id, name: id, type: 'movie', removed: false, temp: false, _ctime: DAY, _mtime: LATER, state: { timesWatched: 0, lastWatched: null, ...state }, ...rest });
+/** Sorted, because titles are read side by side. */
+const viewsOf = (plan) => rowsOf(plan, 'watched').map((row) => [row.ids, row.season, row.episode, row.watched_at]).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
+
+test('Stremio → Trakt sends only the date it knows and leaves started titles off the watchlist', async () => {
+  const items = [
+    await series('tt1', [true, true, false], { video_id: 'tt1:1:3', timeOffset: 600000, duration: 2400000 }),
+    movie('tt2', { timesWatched: 1, lastWatched: DAY }),
+    movie('tt5'),
+    movie('tt6', { timesWatched: 1 }, { removed: true }), // Stremio does not know when.
+  ];
+  const plan = await planCopy('stremio', 'trakt', { stremio: stremio(items), trakt: emptyTrakt() }, resolver);
+  assert.deepEqual(viewsOf(plan), [
+    [{ imdb: 'tt1' }, 1, 1, 'unknown'],
+    [{ imdb: 'tt1' }, 1, 2, LATER],
+    [{ imdb: 'tt2' }, null, null, DAY],
+    [{ imdb: 'tt6' }, null, null, 'unknown'],
+  ]);
+  assert.deepEqual([rowsOf(plan, 'library').map((row) => row.ids), plan.started], [[{ imdb: 'tt5' }], 2]);
+  assert.deepEqual([plan.progress, plan.addons, plan.skipped, plan.caution], [[], [], [], undefined]);
+  const lines = (id) => describeChange('watched', plan.watched.find((entry) => entry.id === id));
+  assert.match(lines('tt1').join(), /^Season 1: episodes 1–2,Last watched .*2026 · 1 without a known date$/);
+  assert.deepEqual(lines('tt6'), ['Marked as watched without a date, as it is not known']);
+  assert.deepEqual(describeChange('library', plan.library[0]), ['Added to your Trakt watchlist']);
+});
+
+test('views that Trakt has under another id are not sent again', async () => {
+  const row = (id, type, season = null, episode = null) => ({ content_id: id, content_type: type, title: 'T', season, episode, watched_at: Date.parse(DAY) });
+  const source = nuvio({
+    watched: [row('tmdb:22', 'movie'), row('tmdb:11', 'series', 1, 1), row('tvdb:111', 'series', 1, 3), row('trakt:1', 'series', 1, 3), row('kitsu:7', 'series', 1, 1), row('tt9', 'channel'), row('tt1', 'series')],
+    library: [{ content_id: 'tmdb:22', content_type: 'movie', name: 'Film', added_at: 1 }],
+    progress: [{ content_id: 'tt1', content_type: 'series', video_id: 'tt1:1:3', season: 1, episode: 3, position: 600000, duration: 2400000, last_watched: Date.parse(LATER) }],
+  });
+  const plan = await planCopy('nuvio', 'trakt', { nuvio: source, trakt: trakt() }, resolver);
+  assert.deepEqual(viewsOf(plan), [[{ trakt: 1 }, 1, 3, DAY]]); // Once, although two ids name it.
+  assert.deepEqual([plan.present.watched, plan.present.library, plan.progress], [3, 1, []]);
+  assert.deepEqual(plan.skipped.map((entry) => entry.reason).sort(), ['Trakt cannot look up its ID, kitsu:7', 'Trakt only has movies and shows', 'it is marked as a whole, without individual episodes']);
+});
+
+test('marking a watchlist title as watched says that Trakt takes it off', async () => {
+  const listed = emptyTrakt({ watchlist: [{ type: 'movie', listed_at: DAY, movie: film }] });
+  const plan = await planCopy('stremio', 'trakt', { stremio: stremio([movie('tt2', { timesWatched: 1, lastWatched: DAY })]), trakt: listed }, resolver);
+  assert.equal(describeChange('watched', plan.watched[0]).at(-1), 'Trakt then takes it off your watchlist');
+});
+
+test('a watchlist with a limit takes the newest titles', async () => {
+  const items = ['tt10', 'tt11', 'tt12'].map((id, index) => ({ ...movie(id), _ctime: `2026-01-0${index + 1}T00:00:00.000Z` }));
+  const listed = [{ type: 'movie', listed_at: DAY, movie: film }];
+  const plan = await planCopy('stremio', 'trakt', { stremio: stremio(items), trakt: emptyTrakt({ watchlist: listed, watchlistLimit: 3 }) }, resolver);
+  assert.deepEqual(plan.library.map((entry) => entry.id), ['tt12', 'tt11']);
+  assert.match(plan.skipped[0].reason, /holds 3 titles at most, so the 1 title you added first/);
+});
+
+test('history that Trakt may already hold raises a caution', async () => {
+  const items = [movie('tt5', { timesWatched: 1, lastWatched: DAY })];
+  const cautionWith = async (changes) => (await planCopy('stremio', 'trakt', { stremio: stremio(items), trakt: emptyTrakt(changes) }, resolver)).caution;
+  assert.equal(await cautionWith({ stats: { movies: { watched: 0 }, episodes: { watched: 0 } } }), undefined);
+  assert.match(await cautionWith({ stats: { movies: { watched: 40 }, episodes: { watched: 0 } } }), /counts 40 watched movies but only sent 0/);
+});
+
+/** A Trakt account whose lists only show new views once `lag` is off, as cached ones would. */
+async function liveTrakt(t, { lag = false, fail = () => null, knows = () => true } = {}) {
+  const server = { plays: [], watchlist: [], posts: [], lag };
+  const { client, requests } = await signedIn(t, ({ url, body }) => {
+    const headers = { 'X-Pagination-Page-Count': '1' };
+    if (url.pathname === '/users/me/stats') return { data: null };
+    if (!body) {
+      const views = server.lag ? [] : server.plays;
+      if (url.pathname === '/sync/watched/movies') return { headers, data: views.filter((view) => !view.season).map((view) => ({ last_watched_at: null, movie: { ids: view.ids } })) };
+      if (url.pathname === '/sync/watched/shows') return { headers, data: views.filter((view) => view.season).map((view) => ({ last_watched_at: null, show: { ids: view.ids }, seasons: [{ number: view.season, episodes: [{ number: view.episode }] }] })) };
+      if (url.pathname.startsWith('/users/me/watchlist')) return { headers, data: server.lag ? [] : server.watchlist.map((ids) => ({ type: 'movie', movie: { ids } })) };
+      return { headers, data: [] };
+    }
+    server.posts.push({ path: url.pathname, body, time: Date.now() });
+    const failure = fail(server.posts.length);
+    if (failure?.before) return failure.before;
+    const missing = { movies: body.movies.filter(({ ids }) => !knows(ids)), shows: [] };
+    const movies = body.movies.filter(({ ids }) => knows(ids));
+    if (url.pathname === '/sync/watchlist') {
+      server.watchlist.push(...movies.map(({ ids }) => ids));
+      return { status: 201, data: { added: { movies: movies.length, shows: 0 }, existing: { movies: 0 }, not_found: missing } };
+    }
+    server.plays.push(...movies.map(({ ids }) => ({ ids })));
+    let episodes = 0;
+    for (const { ids, seasons } of body.shows) {
+      const unknown = [];
+      for (const { number: season, episodes: list } of seasons) {
+        for (const { number } of list) knows(ids, season, number) ? (episodes++, server.plays.push({ ids, season, episode: number })) : unknown.push({ number: season, episodes: [{ number }] });
+      }
+      if (unknown.length) missing.shows.push({ ids: { trakt: null, ...ids }, seasons: unknown });
+    }
+    return failure?.after ?? { data: { added: { movies: movies.length, episodes }, not_found: missing } };
+  });
+  return { server, client, requests };
+}
+const compareWith = async (client, items) => planCopy('stremio', 'trakt', { stremio: stremio(items), trakt: await client.pull() }, resolver);
+
+test('nothing is sent twice, even while Trakt still shows its old lists', async (t) => {
+  const { server, client, requests } = await liveTrakt(t, { lag: true });
+  const items = [await series('tt1', [true, true, false]), movie('tt2', { timesWatched: 1, lastWatched: DAY }), movie('tt5')];
+  await applyToTrakt(await compareWith(client, items), client);
+  assert.deepEqual(server.posts.map(({ path }) => path), ['/sync/history', '/sync/watchlist']);
+  assert.ok(server.posts[1].time - server.posts[0].time >= 1000); // One write per second.
+  assert.deepEqual(server.posts[0].body, {
+    movies: [{ ids: { imdb: 'tt2' }, watched_at: DAY }],
+    shows: [{ ids: { imdb: 'tt1' }, seasons: [{ number: 1, episodes: [{ number: 1, watched_at: 'unknown' }, { number: 2, watched_at: LATER }] }] }],
+  });
+  for (const lag of [true, false]) {
+    server.lag = lag;
+    const again = await compareWith(client, items);
+    assert.deepEqual([again.watched, again.library, again.present.watched, again.present.library], [[], [], 3, 1]);
+  }
+  assert.equal(server.plays.length, 3);
+  assert.ok(requests.length > 10);
+});
+
+test('what Trakt does not know is reported and not offered again', async (t) => {
+  const { client } = await liveTrakt(t, { knows: (ids, season, episode) => ids.imdb !== 'tt5' && episode !== 2 });
+  const items = [await series('tt1', [true, true, false]), movie('tt5')];
+  await applyToTrakt(await compareWith(client, items), client);
+  const again = await compareWith(client, items);
+  assert.deepEqual([again.watched, again.library, again.caution], [[], [], undefined]);
+  assert.deepEqual(again.skipped, [
+    { category: 'watched', name: 'Show', reason: 'Trakt does not have 1 episode of it' },
+    { category: 'library', name: 'tt5', reason: 'Trakt does not have it' },
+  ]);
+});
+
+test('a history write is never repeated on its own, and an unclear failure raises a caution', async (t) => {
+  // Trakt processes the views, but the answer is lost.
+  const { server, client } = await liveTrakt(t, { lag: true, fail: (post) => (post === 1 ? { after: { status: 504 } } : null) });
+  const items = [movie('tt2', { timesWatched: 1, lastWatched: DAY })];
+  await assert.rejects(applyToTrakt(await compareWith(client, items), client), /HTTP 504/);
+  assert.equal(server.posts.length, 1);
+  assert.match((await compareWith(client, items)).caution, /interrupted/);
+  server.lag = false;
+  assert.deepEqual((await compareWith(client, items)).watched, []);
+});
+
+test('being told to slow down is retried, because nothing was written', async (t) => {
+  const { server, client } = await liveTrakt(t, { fail: (post) => (post === 1 ? { before: { status: 429, headers: { 'Retry-After': '1' } } } : null) });
+  await applyToTrakt(await compareWith(client, [movie('tt2', { timesWatched: 1, lastWatched: DAY })]), client);
+  assert.deepEqual([server.posts.length, server.plays.length], [2, 1]);
+});
+
+test('a full account is explained', async (t) => {
+  const { client } = await liveTrakt(t, { fail: () => ({ before: { status: 420 } }) });
+  await assert.rejects(applyToTrakt(await compareWith(client, [movie('tt5')]), client), /reached its limit/);
 });

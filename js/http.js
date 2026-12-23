@@ -11,18 +11,19 @@ export class HttpError extends Error {
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const isRetryable = (status) => status === 0 || status === 429 || status >= 500;
 
 /**
  * Sends a request and returns `{ data, headers }`, with the parsed JSON body as `data` (null when empty).
- * Every request this app retries is a read or an upsert, so repeating one is harmless.
+ * Most requests are reads or upserts, so repeating one after a failure is harmless. Pass `repeatable: false`
+ * for the others: then only a refusal for being too fast is retried, as that request was not carried out.
  */
-export async function request(url, { method = 'GET', headers = {}, body, timeout = 30000, retries = 2 } = {}) {
+export async function request(url, { method = 'GET', headers = {}, body, timeout = 30000, retries = 2, repeatable = true, cache } = {}) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await send(url, { method, headers, body, timeout });
+      return await send(url, { method, headers, body, timeout, cache });
     } catch (error) {
-      if (attempt >= retries || !isRetryable(error.status)) throw error;
+      const { status } = error;
+      if (attempt >= retries || !(status === 429 || (repeatable && (status === 0 || status >= 500)))) throw error;
       await sleep(error.retryAfter ?? 800 * 2 ** attempt);
     }
   }
@@ -33,7 +34,7 @@ export async function requestJson(url, options) {
   return (await request(url, options)).data;
 }
 
-async function send(url, { method, headers, body, timeout }) {
+async function send(url, { method, headers, body, timeout, cache }) {
   const host = new URL(url).host;
   let response;
   let text;
@@ -43,6 +44,7 @@ async function send(url, { method, headers, body, timeout }) {
       headers: body === undefined ? headers : { 'Content-Type': 'application/json', ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(timeout),
+      cache,
       credentials: 'omit',
       referrerPolicy: 'no-referrer',
     });

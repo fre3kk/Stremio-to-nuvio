@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { decodeWatched, encodeWatched } from '../js/bitfield.js';
 import { normalizeAddonUrl } from '../js/addon-url.js';
 import { Approval, CATEGORIES, countOf, describeChange, formatEpisodes, formatPosition } from '../js/changes.js';
-import { applyToNuvio, applyToStremio, buildStremioChanges, planToNuvio, planToStremio } from '../js/migrate.js';
+import { applyToNuvio, applyToStremio, buildStremioChanges, planCopy } from '../js/migrate.js';
+
+const planToNuvio = (stremio, nuvio, resolver) => planCopy('stremio', 'nuvio', { stremio, nuvio }, resolver);
+const planToStremio = (nuvio, stremio, resolver) => planCopy('nuvio', 'stremio', { stremio, nuvio }, resolver);
 
 const T = Date.parse('2026-01-02T03:04:05.678Z');
 const HOUR = 3600000;
