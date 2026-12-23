@@ -51,7 +51,7 @@ const LABELS = {
   addons: ['Addons', 'Including the configuration in their address'],
 };
 
-// Sessions live in this object only. Nothing is written to browser storage.
+// Sessions live in this object only. Browser storage holds nothing but the time of the last copy to Trakt (see trakt.js).
 const state = {
   from: 'stremio',
   to: 'nuvio',

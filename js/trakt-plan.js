@@ -128,7 +128,7 @@ function parseId(type, id) {
  */
 export function traktPlanner(account) {
   const plan = newPlan();
-  const { sent, unknown, unconfirmed, interrupted } = account.receipts;
+  const { sent, unknown, unclear, unconfirmed } = account.receipts;
   const skip = (category, name, reason) => plan.skipped.push({ category, name, reason });
 
   // Every title by each of its ids, so that it is recognised under whichever one the other account uses.
@@ -162,9 +162,13 @@ export function traktPlanner(account) {
   };
   const add = (category, { id, type, name }, detail, rows) => plan[category].push({ id, name: name || id, type, count: rows.length, detail, rows });
   const candidates = [];
+  /** Titles that were watched, although it could not be worked out what of them. */
+  const alsoStarted = new Set();
+  const markStarted = ({ type, id }) => alsoStarted.add(titleKey(type, id));
 
   return {
     plan,
+    markStarted,
 
     addLibrary(title, addedAt) {
       candidates.push({ title, addedAt });
@@ -175,7 +179,10 @@ export function traktPlanner(account) {
       if (!known) return;
       const isSeries = title.type === 'series';
       const views = seen.filter(({ season, episode }) => (season !== null && episode !== null) === isSeries);
-      if (!views.length) return skip('watched', title.name || title.id, 'it is marked as a whole, without individual episodes');
+      if (!views.length) {
+        markStarted(title);
+        return skip('watched', title.name || title.id, 'it is marked as a whole, without individual episodes');
+      }
       const rows = [];
       let refused = 0;
       for (const { season, episode, time, approximate } of views) {
@@ -202,14 +209,16 @@ export function traktPlanner(account) {
       plan.skipped = plan.skipped.filter(({ category }) => category !== 'progress');
       // Trakt takes a title off the watchlist as soon as any of it is watched, so adding those is pointless.
       plan.started = 0;
-      const room = account.watchlistLimit ? Math.max(0, account.watchlistLimit - account.watchlist.length) : Infinity;
+      // Titles sent in this session take up room even while Trakt's list does not show them yet.
+      const unseen = candidates.filter(({ title: { type, id } }) => sent.has(`library|${titleKey(type, id)}`) && !titles.get(titleKey(type, id))?.listed);
+      const room = account.watchlistLimit ? Math.max(0, account.watchlistLimit - account.watchlist.length - unseen.length) : Infinity;
       let left = 0;
       for (const { title } of candidates.sort((a, b) => b.addedAt - a.addedAt)) {
         const known = find('library', title);
         if (!known) continue;
         const key = `library|${titleKey(title.type, title.id)}`;
         if (known.listed || sent.has(key)) plan.present.library++;
-        else if (known.watched.size) plan.started++;
+        else if (known.watched.size || alsoStarted.has(titleKey(title.type, title.id))) plan.started++;
         else if (unknown.has(key)) skip('library', title.name || title.id, 'Trakt does not have it');
         else if (plan.library.length >= room) left++;
         else {
@@ -221,7 +230,8 @@ export function traktPlanner(account) {
       if (unconfirmed) skip('watched', 'Trakt', `it confirmed ${plural(unconfirmed, 'item')} fewer than were sent. Check there before you copy them again`);
 
       const gaps = historyGaps(account);
-      if (interrupted) plan.caution = 'The last copy to Trakt was interrupted, so it may already have some of these views.';
+      if (plan.watched.some(({ rows }) => rows.some(({ key }) => unclear.has(key)))) plan.caution = 'The last copy to Trakt was interrupted, so it may already have some of these views.';
+      else if (account.copiedEarlier) plan.caution = 'WatchFerry copied to Trakt less than two hours ago, before this sign-in, and Trakt can take a while to show new views. It may already have some of these.';
       else if (gaps.length) plan.caution = `${gaps.join('. ')}. Some of these views may already be there.`;
       return plan;
     },

@@ -40,7 +40,8 @@ Not copied: Nuvio collections, catalog layout, app settings and plugins, and Tra
   a matching list, the series is reported rather than guessed.
 - **Copying to Trakt cannot be undone here.** Views are added to your Trakt history, and removing them has to be done on Trakt.
   Trakt files a repeated view as another play, so WatchFerry skips what Trakt already has, never repeats a history request by
-  itself, and leaves history unticked when it cannot tell what Trakt has.
+  itself, and leaves history unticked when it can tell that Trakt's lists may be incomplete or out of date. To notice that after a
+  reload, your browser remembers when you last copied to Trakt, and nothing else.
 - **Trakt gets only dates that are known.** Stremio stores one per series, so earlier episodes are added without a date.
 - **Trakt's watchlist is for things you have not started.** Trakt removes a title from it once you watch any of it.
 - **Trakt data can differ slightly.** Trakt stores how far you got as a percentage, so resume points are approximate. It can

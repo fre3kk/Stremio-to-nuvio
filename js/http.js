@@ -11,7 +11,6 @@ export class HttpError extends Error {
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-
 /**
  * Sends a request and returns `{ data, headers }`, with the parsed JSON body as `data` (null when empty).
  * Most requests are reads or upserts, so repeating one after a failure is harmless. Pass `repeatable: false`

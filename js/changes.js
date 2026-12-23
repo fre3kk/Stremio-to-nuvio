@@ -9,7 +9,7 @@ export const countOf = (plan, category) => plan[category].reduce((sum, entry) =>
 
 // ------------------------------------------------------------------ Approval
 
-const keyOf = (category, entry) => `${category}|${entry.id}`;
+const keyOf = (category, entry) => `${category}|${entry.type}|${entry.id}`;
 const fingerprint = (entry) => JSON.stringify(entry.detail);
 
 /** The reviewed changes, each remembered with exactly what was shown for it. */

@@ -27,7 +27,7 @@ const trakt = (changes = {}) => ({
   playback: [{ progress: 25, paused_at: LATER, type: 'episode', show, episode: { season: 1, number: 3, runtime: 40 } }],
   stats: { movies: { watched: 1 }, episodes: { watched: 2 } },
   watchlistLimit: null,
-  receipts: { sent: new Set(), unknown: new Set(), unconfirmed: 0, interrupted: false },
+  receipts: { sent: new Set(), unknown: new Set(), unclear: new Set(), unconfirmed: 0 },
   ...changes,
 });
 const nuvio = (changes = {}) => ({ library: [], watched: [], progress: [], addons: [], sharesAddons: false, ...changes });
@@ -325,4 +325,73 @@ test('being told to slow down is retried, because nothing was written', async (t
 test('a full account is explained', async (t) => {
   const { client } = await liveTrakt(t, { fail: () => ({ before: { status: 420 } }) });
   await assert.rejects(applyToTrakt(await compareWith(client, [movie('tt5')]), client), /reached its limit/);
+});
+
+test('copying other titles does not clear the caution about an interrupted copy', async (t) => {
+  const { client } = await liveTrakt(t, { lag: true, fail: (post) => (post === 1 ? { after: { status: 504 } } : null) });
+  const unclear = movie('tt2', { timesWatched: 1, lastWatched: DAY });
+  await assert.rejects(applyToTrakt(await compareWith(client, [unclear]), client), /HTTP 504/);
+  const other = movie('tt7', { timesWatched: 1, lastWatched: DAY });
+  const plan = await compareWith(client, [other]);
+  assert.equal(plan.caution, undefined); // It was not part of the interrupted copy.
+  await applyToTrakt(plan, client);
+  assert.match((await compareWith(client, [unclear, other])).caution, /interrupted/);
+});
+
+test('a new sign-in shortly after a copy raises a caution, because Trakt may still show its old lists', async (t) => {
+  const stored = new Map();
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) } });
+  t.after(() => (original ? Object.defineProperty(globalThis, 'localStorage', original) : delete globalThis.localStorage));
+
+  const { client } = await liveTrakt(t, { lag: true });
+  const items = [movie('tt2', { timesWatched: 1, lastWatched: DAY })];
+  const plan = await compareWith(client, items);
+  assert.equal(plan.caution, undefined);
+  await applyToTrakt(plan, client);
+  assert.equal((await compareWith(client, items)).caution, undefined); // The same sign-in knows what it sent.
+  assert.match((await compareWith(new TraktClient('token'), items)).caution, /less than two hours ago/);
+  for (const key of stored.keys()) stored.set(key, String(Date.now() - 3 * 60 * 60 * 1000));
+  assert.equal((await compareWith(new TraktClient('token'), items)).caution, undefined);
+});
+
+test('titles that were just sent count towards the watchlist limit while Trakt does not show them', async (t) => {
+  const { client } = await liveTrakt(t, { lag: true });
+  client.watchlistLimit = 2;
+  await applyToTrakt(await compareWith(client, [movie('tt10'), movie('tt11')]), client);
+  const again = await compareWith(client, [movie('tt10'), movie('tt11'), movie('tt12')]);
+  assert.deepEqual([again.library, again.present.library], [[], 2]);
+  assert.match(again.skipped[0].reason, /holds 2 titles at most/);
+});
+
+test('views that Trakt says it updated count as confirmed', async (t) => {
+  const { client } = await liveTrakt(t, { fail: () => ({ after: { data: { added: { movies: 0, episodes: 0 }, updated: { movies: 1, episodes: 0 }, not_found: {} } } }) });
+  const items = [movie('tt2', { timesWatched: 1, lastWatched: DAY })];
+  await applyToTrakt(await compareWith(client, items), client);
+  assert.deepEqual((await compareWith(client, items)).skipped, []);
+});
+
+test('a watched series without a usable episode list stays off the watchlist', async () => {
+  const unlisted = await series('tt404', [true, false, false]);
+  const plan = await planCopy('stremio', 'trakt', { stremio: stremio([unlisted]), trakt: emptyTrakt() }, resolver);
+  assert.deepEqual([plan.library, plan.started, plan.skipped.length], [[], 1, 1]);
+});
+
+test('a movie and a show with the same TMDB number stay apart', async () => {
+  const row = (type, season = null, episode = null) => ({ content_id: 'tmdb:5', content_type: type, title: type, season, episode, watched_at: Date.parse(DAY) });
+  const source = nuvio({
+    library: [{ content_id: 'tmdb:5', content_type: 'movie', name: 'Film', added_at: 1 }],
+    watched: [row('series', 1, 1)],
+  });
+  const plan = await planCopy('nuvio', 'trakt', { nuvio: source, trakt: emptyTrakt() }, resolver);
+  assert.deepEqual(rowsOf(plan, 'library').map(({ type, ids }) => [type, ids]), [['movie', { tmdb: 5 }]]);
+  assert.deepEqual(rowsOf(plan, 'watched').map(({ type, season, episode }) => [type, season, episode]), [['series', 1, 1]]);
+  assert.deepEqual(plan.skipped, []);
+});
+
+test('dates that an earlier copy from Stremio made up do not reach Trakt', async () => {
+  const items = [await series('tt1', [true, true, true])];
+  const toNuvio = await planCopy('stremio', 'nuvio', { stremio: stremio(items), nuvio: nuvio() }, resolver);
+  const plan = await planCopy('nuvio', 'trakt', { nuvio: nuvio({ watched: rowsOf(toNuvio, 'watched') }), trakt: emptyTrakt() }, resolver);
+  assert.deepEqual(rowsOf(plan, 'watched').map((view) => view.watched_at), ['unknown', 'unknown', LATER]);
 });

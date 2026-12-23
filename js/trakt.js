@@ -10,6 +10,27 @@ const BATCH = 250;
 const HISTORY = '/sync/history';
 const WRITE_INTERVAL = 1100; // It accepts one write per second.
 
+// Trakt can answer with lists that are up to an hour old. The receipts below cover that, but reloading the page
+// or signing in again loses them, so the time of the last history write (and nothing else) is kept in the browser.
+const LAST_COPY = 'watchferry.trakt.lastCopy';
+const LISTS_SETTLE = 2 * 60 * 60 * 1000;
+
+function lastCopy() {
+  try {
+    return Number(globalThis.localStorage?.getItem(LAST_COPY)) || 0;
+  } catch {
+    return 0; // Storage can be turned off.
+  }
+}
+
+function rememberCopy() {
+  try {
+    globalThis.localStorage?.setItem(LAST_COPY, String(Date.now()));
+  } catch {
+    // Without storage there is no warning after a reload; the copy itself does not depend on it.
+  }
+}
+
 const REFUSALS = {
   401: 'Your Trakt sign-in is no longer valid. Sign out of Trakt and sign in again.',
   420: 'Your Trakt account has reached its limit',
@@ -21,8 +42,11 @@ export class TraktClient {
   /**
    * What happened to the things written in this session, by the `key` of their rows. Trakt's lists can lag
    * behind and it does not notice repeats, so this is what keeps a second copy from adding everything twice.
+   * `unclear` holds views whose request failed without telling whether Trakt processed them.
    */
-  #receipts = { sent: new Set(), unknown: new Set(), unconfirmed: 0, interrupted: false };
+  #receipts = { sent: new Set(), unknown: new Set(), unclear: new Set(), unconfirmed: 0 };
+  /** When history was last written before this sign-in, which the receipts know nothing about. */
+  #earlierCopy = lastCopy();
   #nextWrite = 0;
 
   constructor(accessToken) {
@@ -106,7 +130,7 @@ export class TraktClient {
       this.#all('/sync/playback', 'full'),
       this.#send('/users/me/stats').then(({ data }) => data, () => null), // Only used to notice missing history.
     ]);
-    return { watchlist, movies, shows, playback, stats, watchlistLimit: this.watchlistLimit, receipts: this.#receipts };
+    return { watchlist, movies, shows, playback, stats, watchlistLimit: this.watchlistLimit, receipts: this.#receipts, copiedEarlier: Date.now() - this.#earlierCopy < LISTS_SETTLE };
   }
 
   /** Each row is `{ key, type, ids, season, episode, watched_at }`. */
@@ -122,26 +146,27 @@ export class TraktClient {
   async #add(path, toBody, rows, onProgress = () => {}) {
     let done = 0;
     for (const batch of chunk(rows, BATCH)) {
-      const { added, existing, not_found: missing } = await this.#write(path, toBody(batch));
+      const { added, updated, existing, not_found: missing } = await this.#write(path, toBody(batch)).catch((error) => {
+        // Without a clear refusal there is no telling whether Trakt still processed it.
+        const refusedOutright = error.status >= 400 && error.status < 500;
+        if (path === HISTORY && !refusedOutright) for (const row of batch) this.#receipts.unclear.add(row.key);
+        throw error;
+      });
       const refused = findRefused(batch, missing);
       for (const row of batch) this.#receipts[refused.has(row) ? 'unknown' : 'sent'].add(row.key);
-      const confirmed = [added, existing].reduce((sum, counts) => sum + (counts?.movies ?? 0) + (counts?.shows ?? 0) + (counts?.episodes ?? 0), 0);
+      const confirmed = [added, updated, existing].reduce((sum, counts) => sum + (counts?.movies ?? 0) + (counts?.shows ?? 0) + (counts?.episodes ?? 0), 0);
       this.#receipts.unconfirmed += Math.max(0, batch.length - refused.size - confirmed);
       onProgress((done += batch.length), rows.length);
     }
-    if (path === HISTORY && rows.length) this.#receipts.interrupted = false;
   }
 
   async #write(path, body) {
     const repeatable = path !== HISTORY;
     await sleep(Math.max(0, this.#nextWrite - Date.now()));
+    if (!repeatable) rememberCopy();
     try {
       const { data } = await this.#send(path, { method: 'POST', body, retries: 5, repeatable, timeout: 120000 });
       return data ?? {};
-    } catch (error) {
-      // Without a clear refusal there is no telling whether Trakt still processed it.
-      if (!repeatable && !(error.status >= 400 && error.status < 500)) this.#receipts.interrupted = true;
-      throw error;
     } finally {
       this.#nextWrite = Date.now() + WRITE_INTERVAL;
     }

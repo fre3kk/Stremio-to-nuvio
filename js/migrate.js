@@ -12,6 +12,8 @@ const FINISHED_FRACTION = 0.9;
 // Nuvio ignores positions under a second and treats clips this short as error placeholders.
 const MIN_POSITION_MS = 1000;
 const MIN_DURATION_MS = 121000;
+// Stremio keeps one date per series. Spacing episodes this far apart keeps them in viewing order.
+const EPISODE_SPACING_MS = 1000;
 
 const watchedKey = (id, season, episode) => `${id}|${season ?? ''}|${episode ?? ''}`;
 const progressKey = (id, season, episode) => (season !== null && episode !== null ? `${id}_s${season}e${episode}` : id);
@@ -60,12 +62,15 @@ function knownTitles(service, account) {
   return new Set([...account.library, ...account.watched, ...account.progress].map((row) => titleKey(row.content_type, row.content_id)));
 }
 
-/** Gathers the rows of a Nuvio-shaped account by title. */
+/** Gathers the rows of a Nuvio-shaped account by title. TMDB numbers movies and shows separately; other ids are unique. */
 function groupByTitle({ library, watched, progress }) {
   const titles = new Map();
   const title = (row) => {
-    if (!titles.has(row.content_id)) titles.set(row.content_id, { id: row.content_id, type: stremioType(row), library: null, watched: [], progress: [] });
-    return titles.get(row.content_id);
+    const { content_id: id } = row;
+    const type = stremioType(row);
+    const key = /^tmdb:/.test(id) ? titleKey(type, id) : id;
+    if (!titles.has(key)) titles.set(key, { id, type, library: null, watched: [], progress: [] });
+    return titles.get(key);
   };
   for (const row of library) title(row).library = row;
   for (const row of watched) title(row).watched.push(row);
@@ -100,7 +105,10 @@ async function readRows(source, { plan, addLibrary, addWatched, addProgress }, r
       await addLibrary(title, library.added_at, async () => ({ ...(await resolver.resolve(type, id)), year: library.release_info }));
     }
     const seen = watched.map((row) => ({ season: row.season ?? null, episode: row.episode ?? null, time: row.watched_at }));
-    if (seen.length) addWatched(title, seen.sort((a, b) => a.time - b.time));
+    seen.sort((a, b) => a.time - b.time);
+    // Views exactly a second apart were dated by readStremio in an earlier copy, not by watching them.
+    seen.forEach((view, index) => (view.approximate = seen[index + 1]?.time - view.time === EPISODE_SPACING_MS));
+    if (seen.length) addWatched(title, seen);
     for (const row of progress) {
       if (!isUnfinished(row, watched)) continue;
       const { video_id: videoId, season = null, episode = null, position, duration, last_watched: time } = row;
@@ -110,7 +118,7 @@ async function readRows(source, { plan, addLibrary, addWatched, addProgress }, r
   });
 }
 
-async function readStremio(stremio, { plan, addLibrary, addWatched, addProgress }, resolver, onProgress) {
+async function readStremio(stremio, { plan, addLibrary, addWatched, addProgress, markStarted = () => {} }, resolver, onProgress) {
   const items = stremio.items.filter((item) => item?._id && item.state && item.type !== 'other');
   const titleOf = ({ _id: id, type, name }) => ({ id, type, name });
   const addResumePoint = (item, videoId, season, episode) =>
@@ -152,6 +160,7 @@ async function readStremio(stremio, { plan, addLibrary, addWatched, addProgress 
     const spelled = episodeFromId(state.video_id);
     const episodes = anchor || (hasProgress && spelled.season === null) ? await resolveEpisodes(resolver, item.type, item._id, anchor) : null;
 
+    if (damaged || (anchor && !episodes)) markStarted(titleOf(item));
     if (damaged) {
       plan.skipped.push({ category: 'watched', name: item.name, reason: 'Stremio’s watched data for it is unreadable' });
     } else if (anchor && !episodes) {
@@ -160,10 +169,9 @@ async function readStremio(stremio, { plan, addLibrary, addWatched, addProgress 
       const flags = await decodeWatched(state.watched, episodes.videos.map((video) => video.id));
       const seen = episodes.videos.filter((video, index) => flags[index] && seasonOf(video) !== null && episodeOf(video) !== null);
       const latest = ms(state.lastWatched) || ms(item._mtime);
-      // Stremio keeps one date per series. Spacing episodes a second apart keeps them in viewing order.
       const views = seen.map((video, index) => {
         const earlier = seen.length - 1 - index;
-        return { season: seasonOf(video), episode: episodeOf(video), time: latest - earlier * 1000, approximate: earlier > 0 || !ms(state.lastWatched) };
+        return { season: seasonOf(video), episode: episodeOf(video), time: latest - earlier * EPISODE_SPACING_MS, approximate: earlier > 0 || !ms(state.lastWatched) };
       });
       addWatched(titleOf(item), views);
     }
