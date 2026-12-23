@@ -145,6 +145,64 @@ test('Nuvio → Stremio merges into existing records and is repeatable', async (
   for (const category of ALL) assert.equal(countOf(again, category), 0, category);
 });
 
+/** Copies both ways from one pair of snapshots, like the app does, then plans again. */
+async function syncBothWays(stremio, nuvio, categories = ALL) {
+  const toNuvio = await planToNuvio(stremio, nuvio, resolver);
+  const toStremio = await planToStremio(nuvio, stremio, resolver);
+  const pick = (plan) => ({ categories, addonUrls: new Set(plan.addons.map((addon) => addon.url)) });
+  await applyToNuvio(toNuvio, fakeNuvio(nuvio), { index: 1 }, pick(toNuvio));
+  await applyToStremio(toStremio, fakeStremio(stremio), stremio.items, pick(toStremio));
+  const again = [await planToNuvio(stremio, nuvio, resolver), await planToStremio(nuvio, stremio, resolver)];
+  return again.map((plan) => [...categories].map((category) => countOf(plan, category)));
+}
+const NOTHING_LEFT = [[0, 0, 0, 0], [0, 0, 0, 0]];
+
+test('both ways gives each side the union and settles in one pass', async () => {
+  const stremio = await stremioAccount();
+  const nuvio = nuvioAccount();
+  assert.deepEqual(await syncBothWays(stremio, nuvio), NOTHING_LEFT);
+
+  assert.deepEqual(nuvio.library.map((row) => row.content_id).sort(), ['tt1', 'tt3']);
+  assert.deepEqual(nuvio.watched.filter((row) => row.content_id === 'tt1').map((row) => row.episode).sort(), [1, 2, 4]);
+  const show = stremio.items.find((entry) => entry._id === 'tt1');
+  assert.deepEqual(await decodeWatched(show.state.watched, videoIds), [true, true, false, true, false]);
+  assert.equal(show.state.video_id, 'tt1:1:5'); // Nuvio's resume point is the newer one.
+});
+
+test('both ways: newer history does not make an old Stremio resume point look new', async () => {
+  const stremio = await stremioAccount();
+  const nuvio = { ...nuvioAccount(), progress: [] };
+  assert.deepEqual(await syncBothWays(stremio, nuvio), NOTHING_LEFT);
+  assert.equal(nuvio.progress.find((row) => row.progress_key === 'tt1_s1e3').last_watched, T);
+});
+
+test('both ways: a resume point without a date settles too', async () => {
+  const stremio = { items: [item('tt2', 'movie', { lastWatched: null, timeOffset: 600000, duration: 6000000 }, { removed: true, temp: true })], addons: [] };
+  const nuvio = { ...emptyNuvio(), library: [{ content_id: 'tt2', content_type: 'movie', name: 'Movie', added_at: T }] };
+  assert.deepEqual(await syncBothWays(stremio, nuvio), NOTHING_LEFT);
+});
+
+test('finishing something later in Nuvio clears its Stremio resume point, an earlier viewing does not', async () => {
+  for (const [offset, remaining] of [[HOUR, 0], [-HOUR, 600000]]) {
+    const stremio = {
+      items: [
+        item('tt2', 'movie', { timeOffset: 600000, duration: 6000000 }),
+        item('tt1', 'series', { video_id: 'tt1:1:3', timeOffset: 600000, duration: 2400000 }),
+      ],
+      addons: [],
+    };
+    const nuvio = {
+      ...emptyNuvio(),
+      watched: [
+        { content_id: 'tt2', content_type: 'movie', title: 'Movie', season: null, episode: null, watched_at: T + offset },
+        { content_id: 'tt1', content_type: 'series', title: 'Show', season: 1, episode: 3, watched_at: T + offset },
+      ],
+    };
+    assert.deepEqual(await syncBothWays(stremio, nuvio), NOTHING_LEFT);
+    assert.deepEqual(stremio.items.map((entry) => entry.state.timeOffset), [remaining, remaining]);
+  }
+});
+
 test('unselected categories are not written, and sources are not mutated', async () => {
   const stremio = await stremioAccount();
   const before = structuredClone(stremio.items);

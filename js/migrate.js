@@ -17,6 +17,8 @@ const ms = (date) => Date.parse(date ?? '') || 0;
 const iso = (time) => new Date(time).toISOString();
 const watchedKey = (id, season, episode) => `${id}|${season ?? ''}|${episode ?? ''}`;
 const progressKey = (id, season, episode) => (season !== null && episode !== null ? `${id}_s${season}e${episode}` : id);
+/** When a Stremio record's resume point was set, or 0 without any activity. */
+const resumeTime = ({ _mtime, state } = {}) => ms(state?.lastWatched) || (state?.timeOffset > 0 ? ms(_mtime) : 0);
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
 function newPlan() {
@@ -71,7 +73,7 @@ export async function planToNuvio(stremio, nuvio, resolver, onProgress = () => {
 
   const addProgress = (item, videoId, season, episode) => {
     const key = progressKey(item._id, season, episode);
-    const time = ms(item.state.lastWatched) || ms(item._mtime);
+    const time = resumeTime(item);
     const finishedLater = watchedAt.get(watchedKey(item._id, season, episode)) > time;
     if (progressAt.get(key) >= time || finishedLater) return void plan.present.progress++;
     plan.progress.push({
@@ -238,7 +240,7 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
         const time = entry.watched[0].watched_at;
         add('watched', 1, (item) => {
           item.state.timesWatched = 1;
-          touchLastWatched(item, time);
+          recordHistory(item, time, time);
         });
       }
     }
@@ -271,8 +273,10 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
     let added = 0;
     let unknown = 0;
     let latest = 0;
+    let resumedWatchedAt = 0;
     for (const row of rows) {
       const index = indexes.get(`${row.season}|${row.episode}`);
+      if (index !== undefined && ids[index] === record?.state?.video_id) resumedWatchedAt = row.watched_at;
       if (index === undefined) unknown++;
       else if (flags[index]) plan.present.watched++;
       else {
@@ -287,7 +291,7 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
     add('watched', added, (item) => {
       item.state.watched = serialized;
       item.state.timesWatched = (item.state.timesWatched ?? 0) + added;
-      touchLastWatched(item, latest);
+      recordHistory(item, latest, resumedWatchedAt);
     });
   }
 
@@ -298,7 +302,7 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
       (row) => (row.season ?? null) === (progress.season ?? null) && (row.episode ?? null) === (progress.episode ?? null) && row.watched_at >= time,
     );
     if (finished) return;
-    if (ms(record?.state?.lastWatched) >= time) return void plan.present.progress++;
+    if (resumeTime(record) >= time) return void plan.present.progress++;
     add('progress', 1, (item) => {
       item.state.video_id = progress.video_id;
       item.state.timeOffset = Math.round(position);
@@ -326,6 +330,16 @@ function stremioType({ content_type: type, content_id: id }) {
 
 function touchLastWatched(item, time) {
   item.state.lastWatched = iso(Math.max(ms(item.state.lastWatched), time));
+}
+
+/**
+ * Dates newly added history. Stremio has one date per title, which also dates its resume point: moving it
+ * would make an old resume point look recent. So it only moves when there is none, or when the resumed video
+ * was finished later (`resumedWatchedAt`), which clears the resume point as Stremio itself does.
+ */
+function recordHistory(item, time, resumedWatchedAt) {
+  if (resumedWatchedAt > resumeTime(item)) item.state.timeOffset = 0;
+  if (!(item.state.timeOffset > 0)) touchLastWatched(item, time);
 }
 
 function newStremioRecord({ id, type, library }, name, poster) {
@@ -394,6 +408,8 @@ export function buildStremioChanges(plan, items, categories, now = Date.now()) {
       if (!changes.has(id)) changes.set(id, records.has(id) ? structuredClone(records.get(id)) : create());
       const item = changes.get(id);
       item.state ??= create().state;
+      // `_mtime` is about to change, so pin the date of a resume point that relied on it.
+      if (item.state.timeOffset > 0 && !item.state.lastWatched) item.state.lastWatched = iso(resumeTime(item));
       edit(item);
       item._mtime = iso(now);
     }

@@ -12,17 +12,22 @@ const LABELS = {
   addons: ['Addons', 'Including the configuration in their address'],
 };
 
+const DIRECTIONS = {
+  'to-nuvio': { label: 'Stremio to Nuvio', arrow: '→', targets: ['nuvio'] },
+  'to-stremio': { label: 'Nuvio to Stremio', arrow: '←', targets: ['stremio'] },
+  both: { label: 'Both ways', arrow: '⇄', targets: ['stremio', 'nuvio'] },
+};
+
 // Sessions live in this object only. Nothing is written to browser storage.
 const state = {
-  from: 'stremio',
+  direction: 'to-nuvio',
   accounts: { stremio: newAccount(), nuvio: newAccount() },
   profiles: [],
   profile: null,
   job: null, // { label, done, total, writing }
-  review: null, // { plan, source, target, resolver }
-  selection: { categories: new Set(CATEGORIES), addonUrls: new Set() },
+  review: null, // { resolver, plans: { [target]: plan }, selections: { [target]: { categories, addonUrls } } }
   backup: true,
-  result: null,
+  result: null, // { plans, left: { [target]: number } }
   error: null,
 };
 
@@ -30,7 +35,8 @@ function newAccount() {
   return { client: null, busy: false, link: null, error: null };
 }
 
-const to = () => (state.from === 'stremio' ? 'nuvio' : 'stremio');
+const targets = () => DIRECTIONS[state.direction].targets;
+const targetNames = () => targets().map((target) => NAMES[target]).join(' and ');
 const client = (service) => state.accounts[service].client;
 const number = (value) => value.toLocaleString();
 const messageOf = (error) => error?.message || 'Something went wrong';
@@ -44,7 +50,7 @@ function h(tag, props = {}, ...children) {
     else if (name in node && name !== 'list') node[name] = value;
     else node.setAttribute(name, value);
   }
-  node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false));
+  node.append(...children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false));
   return node;
 }
 
@@ -56,19 +62,39 @@ function announce(text) {
   document.getElementById('status').textContent = text;
 }
 
+// ------------------------------------------------------------------ Direction
+
+function renderDirection() {
+  document.getElementById('direction').replaceChildren(
+    h('fieldset', { className: 'direction', disabled: Boolean(state.job) },
+      h('legend', {}, 'What to copy where'),
+      Object.entries(DIRECTIONS).map(([value, { label }]) =>
+        h('label', {},
+          h('input', { type: 'radio', name: 'direction', value, checked: value === state.direction, onchange: () => setDirection(value) }),
+          h('span', {}, label),
+        )),
+    ),
+  );
+}
+
+function setDirection(direction) {
+  state.direction = direction;
+  resetReview();
+  renderAccounts();
+}
+
 // ------------------------------------------------------------------ Accounts
 
 function renderAccounts() {
-  const locked = Boolean(state.job);
   const root = document.getElementById('accounts');
   // Either card can change while the other is being filled in, so carry typed text and focus across.
   const inputKey = (input) => `${input.closest('.account').classList[1]}.${input.name}`;
   const typed = new Map([...root.querySelectorAll('input')].map((input) => [inputKey(input), input.value]));
   const focused = document.activeElement?.matches('#accounts input') ? inputKey(document.activeElement) : null;
   root.replaceChildren(
-    accountCard(state.from, 'Copy from'),
-    button('⇄', swap, { className: 'swap', disabled: locked, title: 'Swap direction', ariaLabel: 'Swap direction' }),
-    accountCard(to(), 'Copy to'),
+    accountCard('stremio'),
+    h('span', { className: 'arrow', ariaHidden: 'true' }, DIRECTIONS[state.direction].arrow),
+    accountCard('nuvio'),
   );
   for (const input of root.querySelectorAll('input')) {
     const key = inputKey(input);
@@ -77,7 +103,8 @@ function renderAccounts() {
   }
 }
 
-function accountCard(service, role) {
+function accountCard(service) {
+  const role = state.direction === 'both' ? 'Copy to and from' : targets().includes(service) ? 'Copy to' : 'Copy from';
   const account = state.accounts[service];
   let body;
   if (account.client) body = signedIn(service, account);
@@ -219,12 +246,6 @@ function signOut(service) {
   renderAccounts();
 }
 
-function swap() {
-  state.from = to();
-  resetReview();
-  renderAccounts();
-}
-
 // ------------------------------------------------------------------ Review
 
 function resetReview() {
@@ -236,19 +257,21 @@ function renderReview() {
   const root = document.getElementById('review');
   if (!client('stremio') || !client('nuvio')) return root.replaceChildren();
   let content;
-  if (state.job) content = jobView();
-  else if (state.result) content = resultView();
+  if (state.job) content = panel(jobView());
+  else if (state.result) content = panel(resultView());
   else if (state.review) content = planView();
   else {
-    content = [
+    content = panel([
       h('h2', {}, 'Compare the accounts'),
-      h('p', { className: 'muted' }, `Reads both accounts and shows what ${NAMES[to()]} is missing. Nothing is changed yet.`),
+      h('p', { className: 'muted' }, `Reads both accounts and shows what ${targets().length > 1 ? 'each one' : targetNames()} is missing. Nothing is changed yet.`),
       errorBox(state.error),
       h('div', { className: 'actions' }, button('Compare accounts', compare, { className: 'primary' })),
-    ];
+    ]);
   }
-  root.replaceChildren(h('div', { className: 'panel' }, content));
+  root.replaceChildren(...[content].flat());
 }
+
+const panel = (...children) => h('div', { className: 'panel' }, children.flat());
 
 function jobView() {
   const { label, done, total } = state.job;
@@ -259,36 +282,49 @@ function jobView() {
   ];
 }
 
-const selectedCount = (plan, category) => {
-  if (!state.selection.categories.has(category)) return 0;
-  return category === 'addons' ? plan.addons.filter((addon) => state.selection.addonUrls.has(addon.url)).length : countOf(plan, category);
-};
+function selectedCount(plan, category, { categories, addonUrls }) {
+  if (!categories.has(category)) return 0;
+  return category === 'addons' ? plan.addons.filter((addon) => addonUrls.has(addon.url)).length : countOf(plan, category);
+}
+
+const selectedTotal = (plan, selection) => CATEGORIES.reduce((sum, category) => sum + selectedCount(plan, category, selection), 0);
 
 function planView() {
-  const { plan } = state.review;
-  const chosen = CATEGORIES.reduce((sum, category) => sum + selectedCount(plan, category), 0);
-  const nothing = CATEGORIES.every((category) => countOf(plan, category) === 0);
+  const { plans, selections } = state.review;
+  const chosen = targets().reduce((sum, target) => sum + selectedTotal(plans[target], selections[target]), 0);
+  const nothing = targets().every((target) => CATEGORIES.every((category) => countOf(plans[target], category) === 0));
   return [
-    h('h2', {}, nothing ? `${NAMES[to()]} already has everything` : `What ${NAMES[to()]} is missing`),
-    h('ul', { className: 'rows' }, CATEGORIES.map((category) => categoryRow(plan, category))),
-    skippedView(plan),
-    errorBox(state.error),
-    !nothing &&
-      h('label', { className: 'check' },
-        h('input', { type: 'checkbox', checked: state.backup, onchange: (event) => (state.backup = event.target.checked) }),
-        `First download a copy of my current ${NAMES[to()]} data (JSON, contains private addon addresses)`,
+    h('div', { className: 'plans' }, targets().map((target) => targetPlan(target, plans[target]))),
+    panel(
+      targets().length > 1 && !nothing &&
+        h('p', { className: 'muted' }, 'If you removed a title from one account, copying both ways brings it back from the other. To avoid that, untick Library under the account you removed it from.'),
+      errorBox(state.error),
+      !nothing &&
+        h('label', { className: 'check' },
+          h('input', { type: 'checkbox', checked: state.backup, onchange: (event) => (state.backup = event.target.checked) }),
+          `First download a copy of my current ${targetNames()} data (JSON, contains private addon addresses)`,
+        ),
+      h('div', { className: 'actions' },
+        !nothing && button(`Copy ${number(chosen)} ${chosen === 1 ? 'item' : 'items'} to ${targetNames()}`, copy, { className: 'primary', disabled: chosen === 0 }),
+        button('Compare again', compare),
       ),
-    h('div', { className: 'actions' },
-      !nothing && button(`Copy ${number(chosen)} ${chosen === 1 ? 'item' : 'items'} to ${NAMES[to()]}`, copy, { className: 'primary', disabled: chosen === 0 }),
-      button('Compare again', compare),
     ),
   ];
 }
 
-function categoryRow(plan, category) {
+function targetPlan(target, plan) {
+  const nothing = CATEGORIES.every((category) => countOf(plan, category) === 0);
+  return h('section', { className: `panel plan ${target}` },
+    h('h2', {}, nothing ? `${NAMES[target]} already has everything` : `What ${NAMES[target]} is missing`),
+    h('ul', { className: 'rows' }, CATEGORIES.map((category) => categoryRow(target, plan, category))),
+    skippedView(plan),
+  );
+}
+
+function categoryRow(target, plan, category) {
   const total = countOf(plan, category);
   const [name, hint] = LABELS[category];
-  const { categories, addonUrls } = state.selection;
+  const { categories, addonUrls } = state.review.selections[target];
   const toggle = (set, key) => (event) => {
     if (event.target.checked) set.add(key);
     else set.delete(key);
@@ -299,14 +335,14 @@ function categoryRow(plan, category) {
   const showAddons = category === 'addons' && total > 0 && categories.has('addons');
   return h('li', {},
     h('label', { className: 'row' },
-      h('input', { id: `category-${category}`, type: 'checkbox', checked: total > 0 && categories.has(category), disabled: total === 0, onchange: toggle(categories, category) }),
+      h('input', { id: `${target}-${category}`, type: 'checkbox', checked: total > 0 && categories.has(category), disabled: total === 0, onchange: toggle(categories, category) }),
       h('span', { className: 'name' }, name, h('span', { className: 'hint' }, hint)),
       h('span', { className: 'count' }, h('strong', {}, number(total)), ' to add', h('span', { className: 'hint' }, `${number(plan.present[category])} already there`)),
     ),
     showAddons &&
       h('ul', { className: 'choices' }, plan.addons.map((addon, index) =>
         h('li', {}, h('label', { className: 'check' },
-          h('input', { id: `addon-${index}`, type: 'checkbox', checked: addonUrls.has(addon.url), onchange: toggle(addonUrls, addon.url) }),
+          h('input', { id: `${target}-addon-${index}`, type: 'checkbox', checked: addonUrls.has(addon.url), onchange: toggle(addonUrls, addon.url) }),
           h('span', {}, addon.name, ' ', h('span', { className: 'host' }, new URL(addon.url).host)),
         )),
       )),
@@ -322,26 +358,38 @@ function skippedView({ skipped }) {
 }
 
 function resultView() {
-  const { left, plan } = state.result;
+  const { left, plans } = state.result;
+  const short = targets().filter((target) => left[target] > 0);
+  const skipped = targets().filter((target) => plans[target].skipped.length);
   return [
-    h('h2', {}, left ? 'Copied, with some items missing' : 'Copied'),
+    h('h2', {}, short.length ? 'Copied, with some items missing' : 'Copied'),
     h('p', { className: 'done' },
-      left
-        ? `${NAMES[to()]} accepted the data, but ${number(left)} of the selected items do not show up there yet. Compare again to retry them.`
-        : `Everything you selected is now in your ${NAMES[to()]} account. If an app is already open, restart it to see the changes.`,
+      short.length
+        ? `The data was accepted, but some selected items do not show up yet: ${short.map((target) => `${number(left[target])} in ${NAMES[target]}`).join(', ')}. Compare again to retry them.`
+        : `Everything you selected is now in your ${targetNames()} ${targets().length > 1 ? 'accounts' : 'account'}. If an app is already open, restart it to see the changes.`,
     ),
-    skippedView(plan),
-    h('div', { className: 'actions' }, button('Compare again', compare, { className: left ? 'primary' : '' })),
+    skipped.map((target) => h('div', {}, targets().length > 1 && h('p', { className: 'muted' }, `To ${NAMES[target]}`), skippedView(plans[target]))),
+    h('div', { className: 'actions' }, button('Compare again', compare, { className: short.length ? 'primary' : '' })),
   ];
 }
 
 // ------------------------------------------------------------------ Jobs
 
-const pull = (service) => (service === 'nuvio' ? client('nuvio').pull(state.profile) : client('stremio').pull());
+async function pullBoth() {
+  const [stremio, nuvio] = await Promise.all([client('stremio').pull(), client('nuvio').pull(state.profile)]);
+  return { stremio, nuvio };
+}
 
-function buildPlan(source, target, resolver) {
-  const planner = state.from === 'stremio' ? planToNuvio : planToStremio;
-  return planner(source, target, resolver, (done, total) => setJob('Reading titles and episode lists', done, total));
+/** Plans every direction from the same reading of both accounts. */
+async function buildPlans({ stremio, nuvio }, resolver) {
+  const plans = {};
+  for (const target of targets()) {
+    const report = (done, total) => setJob(`Working out what ${NAMES[target]} is missing`, done, total);
+    plans[target] = target === 'nuvio'
+      ? await planToNuvio(stremio, nuvio, resolver, report)
+      : await planToStremio(nuvio, stremio, resolver, report);
+  }
+  return plans;
 }
 
 function setJob(label, done = 0, total = 0, writing = state.job?.writing ?? false) {
@@ -362,6 +410,7 @@ async function runJob(label, work) {
   if (state.job) return;
   state.error = null;
   setJob(label);
+  renderDirection();
   renderAccounts();
   try {
     await work();
@@ -371,6 +420,7 @@ async function runJob(label, work) {
     announce(state.error);
   } finally {
     state.job = null;
+    renderDirection();
     renderAccounts();
     renderReview();
   }
@@ -379,37 +429,50 @@ async function runJob(label, work) {
 function compare() {
   return runJob('Reading both accounts', async () => {
     state.result = null;
-    const [source, target] = await Promise.all([pull(state.from), pull(to())]);
-    const stremio = state.from === 'stremio' ? source : target;
+    const accounts = await pullBoth();
     // Metadata addons known to either account help to resolve episode lists.
-    const nuvioAddons = state.from === 'nuvio'
-      ? (await mapLimit(source.addons, 6, async ({ url }) => ({ transportUrl: url, manifest: await fetchManifest(url) }))).filter((addon) => addon.manifest)
+    const nuvioAddons = targets().includes('stremio')
+      ? (await mapLimit(accounts.nuvio.addons, 6, async ({ url }) => ({ transportUrl: url, manifest: await fetchManifest(url) }))).filter((addon) => addon.manifest)
       : [];
-    const resolver = new MetaResolver([...stremio.addons, ...nuvioAddons]);
-    const plan = await buildPlan(source, target, resolver);
-    state.selection = { categories: new Set(CATEGORIES), addonUrls: new Set(plan.addons.map((addon) => addon.url)) };
-    state.review = { plan, source, target, resolver };
+    const resolver = new MetaResolver([...accounts.stremio.addons, ...nuvioAddons]);
+    const plans = await buildPlans(accounts, resolver);
+    const selections = {};
+    for (const target of targets()) {
+      selections[target] = { categories: new Set(CATEGORIES), addonUrls: new Set(plans[target].addons.map((addon) => addon.url)) };
+    }
+    state.review = { resolver, plans, selections };
   });
 }
 
 function copy() {
   return runJob('Checking for recent changes', async () => {
-    const { source, resolver } = state.review;
-    // Re-read the target so anything watched since the comparison is respected, not overwritten.
-    const target = await pull(to());
-    const plan = await buildPlan(source, target, resolver);
-    if (state.backup) downloadBackup(target);
+    const { resolver, selections } = state.review;
+    // Read again so anything watched since the comparison is respected, not overwritten.
+    const accounts = await pullBoth();
+    const plans = await buildPlans(accounts, resolver);
+    if (state.backup) downloadBackup(accounts);
 
-    setJob(`Copying to ${NAMES[to()]}`, 0, 0, true);
-    const report = (label, done, total) => setJob(`Copying: ${label.toLowerCase()}`, done, total);
-    if (to() === 'nuvio') await applyToNuvio(plan, client('nuvio'), state.profile, state.selection, report);
-    else await applyToStremio(plan, client('stremio'), target.items, state.selection, report);
+    // From here on the comparison is outdated, whatever happens.
+    state.review = null;
+    const finished = [];
+    for (const target of targets()) {
+      setJob(`Copying to ${NAMES[target]}`, 0, 0, true);
+      const report = (label, done, total) => setJob(`Copying to ${NAMES[target]}: ${label.toLowerCase()}`, done, total);
+      try {
+        if (target === 'nuvio') await applyToNuvio(plans.nuvio, client('nuvio'), state.profile, selections.nuvio, report);
+        else await applyToStremio(plans.stremio, client('stremio'), accounts.stremio.items, selections.stremio, report);
+      } catch (error) {
+        const before = finished.length ? `${finished.join(' and ')} was updated, but copying` : 'Copying';
+        throw new Error(`${before} to ${NAMES[target]} stopped partway: ${messageOf(error)}. Compare again to see what is left.`);
+      }
+      finished.push(NAMES[target]);
+    }
 
     setJob('Checking the result', 0, 0, false);
     try {
-      const after = await buildPlan(source, await pull(to()), resolver);
-      const left = CATEGORIES.reduce((sum, category) => sum + selectedCount(after, category), 0);
-      state.result = { left, plan };
+      const after = await buildPlans(await pullBoth(), resolver);
+      const left = Object.fromEntries(targets().map((target) => [target, selectedTotal(after[target], selections[target])]));
+      state.result = { left, plans };
     } catch (error) {
       throw new Error(`Everything was sent, but the result could not be checked: ${messageOf(error)}. Compare again to verify.`);
     }
@@ -417,10 +480,13 @@ function copy() {
   });
 }
 
-function downloadBackup(target) {
-  const blob = new Blob([JSON.stringify({ service: to(), profile: to() === 'nuvio' ? state.profile : undefined, savedAt: new Date().toISOString(), ...target }, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  h('a', { href: url, download: `${to()}-backup-${new Date().toISOString().slice(0, 10)}.json` }).click();
+/** Saves the accounts about to be written to, in one file. */
+function downloadBackup(accounts) {
+  const now = new Date().toISOString();
+  const backup = { savedAt: now };
+  for (const target of targets()) backup[target] = target === 'nuvio' ? { profile: state.profile, ...accounts.nuvio } : accounts.stremio;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
+  h('a', { href: url, download: `${targets().join('-and-')}-backup-${now.slice(0, 10)}.json` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
@@ -428,5 +494,6 @@ window.addEventListener('beforeunload', (event) => {
   if (state.job?.writing) event.preventDefault();
 });
 
+renderDirection();
 renderAccounts();
 renderReview();

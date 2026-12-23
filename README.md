@@ -1,7 +1,7 @@
 # Stremio ⇄ Nuvio
 
 A static web page that copies your data between a [Stremio](https://www.stremio.com) account and a
-[Nuvio](https://nuvio.tv) account, in either direction. There is no server: your browser talks to both services directly.
+[Nuvio](https://nuvio.tv) account, in either direction or both ways at once. There is no server: your browser talks to both services directly.
 
 | | Stremio → Nuvio | Nuvio → Stremio |
 | --- | --- | --- |
@@ -18,16 +18,29 @@ Not copied: Nuvio collections, catalog layout and app settings, plugins, and lin
 npm start        # serves the folder on http://localhost:8080 (needs Python 3)
 ```
 
-To host it, publish the repository as is on any static host, for example GitHub Pages from the root of a branch. There is no
-build step and there are no dependencies. It has to be served over HTTP(S); opening `index.html` as a file will not work.
+It has to be served over HTTP(S); opening `index.html` as a file will not work. There is no build step and there are no
+dependencies, so any static host will do.
+
+### GitHub Pages
+
+`.github/workflows/pages.yml` runs the tests and publishes the page on every push to `main`. Turn it on once, under
+**Settings → Pages → Source: GitHub Actions**. The page then lives at `https://<owner>.github.io/<repository>/`.
+
+On a free GitHub plan, Pages needs a public repository. The published page is public either way.
+
+### Steps
 
 1. Sign in to both accounts, with a code you approve on the service's own site or with email and password.
-2. Pick the direction and the Nuvio profile, then **Compare accounts**. Nothing is written yet.
-3. Choose what to copy. The page re-reads the receiving account before writing and checks the result afterwards.
+2. Pick a direction (Stremio to Nuvio, Nuvio to Stremio, or both ways) and the Nuvio profile, then **Compare accounts**.
+   Nothing is written yet.
+3. Choose what each account should receive. The page re-reads both accounts before writing and checks the result afterwards.
 
 ## What to expect
 
 - **It only adds.** Existing entries stay, a newer resume point wins over an older one, and running it twice changes nothing.
+  One exception: if you finished something in Nuvio after pausing it in Stremio, its Stremio resume point is cleared.
+- **Both ways means both accounts end up with everything.** Removals are not synced: a title you removed on one side comes back
+  if the other side still has it. It is a one-time copy, not continuous syncing.
 - **Sign-ins stay in memory** and are gone when the page closes. Episode lists are requested from Cinemeta and from your own
   metadata addons, so those services see which titles are looked up.
 - **Dates of watched episodes are approximate** coming from Stremio, which stores one date per series.
