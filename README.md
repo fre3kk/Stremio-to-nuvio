@@ -1,4 +1,6 @@
-# Stremio ⇄ Nuvio
+# WatchFerry
+
+**Use it at <https://fre3kk.github.io/watchferry/>**
 
 A static web page that copies your data between a [Stremio](https://www.stremio.com) account and a
 [Nuvio](https://nuvio.tv) account, in either direction or both ways at once. There is no server: your browser talks to both services directly.
@@ -12,23 +14,7 @@ A static web page that copies your data between a [Stremio](https://www.stremio.
 
 Not copied: Nuvio collections, catalog layout and app settings, plugins, and linked services such as Trakt.
 
-## Use it
-
-```sh
-npm start        # serves the folder on http://localhost:8080 (needs Python 3)
-```
-
-It has to be served over HTTP(S); opening `index.html` as a file will not work. There is no build step and there are no
-dependencies, so any static host will do.
-
-### GitHub Pages
-
-`.github/workflows/pages.yml` runs the tests and publishes the page on every push to `main`. Turn it on once, under
-**Settings → Pages → Source: GitHub Actions**. The page then lives at `https://<owner>.github.io/<repository>/`.
-
-On a free GitHub plan, Pages needs a public repository. The published page is public either way.
-
-### Steps
+## Steps
 
 1. Sign in to both accounts, with a code you approve on the service's own site or with email and password.
 2. Pick a direction (Stremio to Nuvio, Nuvio to Stremio, or both ways) and the Nuvio profile, then **Compare accounts**.
@@ -51,6 +37,22 @@ On a free GitHub plan, Pages needs a public repository. The published page is pu
   a matching list, the series is reported rather than guessed.
 - **The backup file is for reference.** There is no restore button, and it contains addon addresses, which often include
   private keys.
+
+## Run it yourself
+
+```sh
+npm start        # serves the folder on http://localhost:8080 (needs Python 3)
+```
+
+It has to be served over HTTP(S); opening `index.html` as a file will not work. There is no build step and there are no
+dependencies, so any static host will do.
+
+### GitHub Pages
+
+`.github/workflows/pages.yml` runs the tests and publishes the page on every push to `main`. Turn it on once, under
+**Settings → Pages → Source: GitHub Actions**. The page then lives at `https://<owner>.github.io/<repository>/`.
+
+On a free GitHub plan, Pages needs a public repository. The published page is public either way.
 
 ## Code
 
