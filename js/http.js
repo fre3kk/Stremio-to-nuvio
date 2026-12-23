@@ -14,10 +14,10 @@ export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isRetryable = (status) => status === 0 || status === 429 || status >= 500;
 
 /**
- * Sends a request and returns the parsed JSON body (null when empty).
+ * Sends a request and returns `{ data, headers }`, with the parsed JSON body as `data` (null when empty).
  * Every request this app retries is a read or an upsert, so repeating one is harmless.
  */
-export async function requestJson(url, { method = 'GET', headers = {}, body, timeout = 30000, retries = 2 } = {}) {
+export async function request(url, { method = 'GET', headers = {}, body, timeout = 30000, retries = 2 } = {}) {
   for (let attempt = 0; ; attempt++) {
     try {
       return await send(url, { method, headers, body, timeout });
@@ -26,6 +26,11 @@ export async function requestJson(url, { method = 'GET', headers = {}, body, tim
       await sleep(error.retryAfter ?? 800 * 2 ** attempt);
     }
   }
+}
+
+/** Like `request`, for callers that only need the body. */
+export async function requestJson(url, options) {
+  return (await request(url, options)).data;
 }
 
 async function send(url, { method, headers, body, timeout }) {
@@ -65,7 +70,7 @@ async function send(url, { method, headers, body, timeout }) {
     if (seconds > 0) error.retryAfter = Math.min(seconds, 60) * 1000;
     throw error;
   }
-  return data;
+  return { data, headers: response.headers };
 }
 
 /** Runs `worker` over `items` with at most `limit` in flight. */

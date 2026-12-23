@@ -3,22 +3,24 @@
 **Use it at <https://fre3kk.github.io/watchferry/>**
 
 A static web page that copies your data between a [Stremio](https://www.stremio.com) account and a
-[Nuvio](https://nuvio.tv) account, in either direction or both ways at once. There is no server: your browser talks to both services directly.
+[Nuvio](https://nuvio.tv) account, in either direction or both ways at once. It can also copy from a
+[Trakt](https://trakt.tv) account to either of them. There is no server: your browser talks to the services directly.
 
-| | Stremio → Nuvio | Nuvio → Stremio |
-| --- | --- | --- |
-| Library | ✓ | ✓ |
-| Watched movies and episodes | ✓ | ✓ |
-| Continue watching | ✓ | ✓ latest episode per series (Stremio keeps only one) |
-| Addons | ✓ except those running inside the Stremio desktop app | ✓ if turned on and online |
+| | Stremio → Nuvio | Nuvio → Stremio | Trakt → Stremio or Nuvio |
+| --- | --- | --- | --- |
+| Library | ✓ | ✓ | ✓ from the watchlist |
+| Watched movies and episodes | ✓ | ✓ | ✓ |
+| Continue watching | ✓ | ✓ latest episode per series (Stremio keeps only one) | ✓ position worked out from a percentage |
+| Addons | ✓ except those running inside the Stremio desktop app | ✓ if turned on and online | Trakt has none |
 
-Not copied: Nuvio collections, catalog layout and app settings, plugins, and linked services such as Trakt.
+Not copied: Nuvio collections, catalog layout, app settings and plugins, and Trakt collections, personal lists and ratings.
+Nothing is ever written to Trakt.
 
 ## Steps
 
-1. Sign in to both accounts, with a code you approve on the service's own site or with email and password.
-2. Pick a direction (Stremio to Nuvio, Nuvio to Stremio, or both ways) and the Nuvio profile, then **Compare accounts**.
-   Nothing is written yet.
+1. Pick what to copy from and to, or tick **Copy both ways**.
+2. Sign in to both accounts, with a code you approve on the service's own site or, except for Trakt, with email and password.
+   Pick the Nuvio profile, then **Compare accounts**. Nothing is written yet.
 3. **Review the changes.** Every title is listed with what happens to it: which episodes get marked, where a resume point moves
    from and to, which addon is added. Search the list and untick anything you do not want.
 4. Confirm. The page re-reads both accounts, writes only changes that are still exactly as you reviewed them, and checks the
@@ -35,6 +37,12 @@ Not copied: Nuvio collections, catalog layout and app settings, plugins, and lin
 - **Dates of watched episodes are approximate** coming from Stremio, which stores one date per series.
 - **Some series can be skipped.** Stremio stores watched episodes as positions in an episode list. If no metadata addon returns
   a matching list, the series is reported rather than guessed.
+- **Trakt data can differ slightly.** Trakt stores how far you got as a percentage, so resume points are approximate. It can
+  number episodes differently from Stremio; episodes that Stremio's list does not have are reported. Titles without an IMDb ID
+  cannot go to Stremio.
+- **Nuvio may show Trakt instead of what you copied.** With Trakt connected inside the Nuvio app, Nuvio reads library and progress
+  from Trakt by default. Set *Library Source* to Nuvio Library and *Watch Progress* to Nuvio Sync to see its own data.
+- **Sign out of Trakt when you are done.** That withdraws WatchFerry's access. Closing the page only forgets the sign-in.
 - **The backup file is for reference.** There is no restore button, and it contains addon addresses, which often include
   private keys.
 
@@ -54,19 +62,26 @@ dependencies, so any static host will do.
 
 On a free GitHub plan, Pages needs a public repository. The published page is public either way.
 
+### Trakt
+
+Signing in needs a [Trakt API app](https://developer.trakt.tv/docs/create-an-app). Its client ID, which is public, is in
+`js/trakt.js`; there is no client secret. A new Trakt app is limited to its owner and 16 invited people until Trakt grants
+it Production access. If you host your own copy, create your own app and put its client ID there.
+
 ## Code
 
 | File | Role |
 | --- | --- |
 | `js/migrate.js` | Compares accounts, builds the plan, writes it |
 | `js/changes.js` | Wording and approval of each change |
-| `js/stremio.js`, `js/nuvio.js` | API clients |
+| `js/stremio.js`, `js/nuvio.js`, `js/trakt.js` | API clients |
 | `js/bitfield.js` | Stremio's watched-episode format |
 | `js/meta.js` | Title and episode list lookup |
 | `js/app.js` | Interface |
 
 `npm test` runs the unit tests (Node 22). The API formats follow the open-source
 [stremio-core](https://github.com/Stremio/stremio-core) and [NuvioMobile](https://github.com/NuvioMedia/NuvioMobile) clients.
-Neither service documents these APIs for third parties, so they can change without notice.
+Neither service documents these APIs for third parties, so they can change without notice. Trakt's API is
+[documented](https://developer.trakt.tv).
 
-Unofficial and not affiliated with Stremio or Nuvio.
+Unofficial and not affiliated with Stremio or Nuvio. WatchFerry uses Trakt but is not endorsed or certified by Trakt.

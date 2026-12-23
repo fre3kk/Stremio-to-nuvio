@@ -1,11 +1,49 @@
 import { StremioClient } from './stremio.js';
 import { discoverServer, NuvioClient, OFFICIAL_SERVER } from './nuvio.js';
+import { TraktClient } from './trakt.js';
 import { MetaResolver } from './meta.js';
 import { Approval, CATEGORIES, countOf, describeChange, typeLabel } from './changes.js';
-import { applyToNuvio, applyToStremio, fetchManifest, planToNuvio, planToStremio } from './migrate.js';
+import { applyToNuvio, applyToStremio, fetchManifest, planCopy } from './migrate.js';
 import { mapLimit } from './http.js';
 
-const NAMES = { stremio: 'Stremio', nuvio: 'Nuvio' };
+/**
+ * `startLink` returns the code to approve, with a `wait(signal)` that resolves once that happened.
+ * A service without `login` signs in with a code only, and one that is not `writable` can only be copied from.
+ */
+const SERVICES = {
+  stremio: {
+    name: 'Stremio',
+    writable: true,
+    login: (email, password) => StremioClient.login(email, password),
+    async startLink() {
+      const link = await StremioClient.startLink();
+      return { ...link, wait: (signal) => StremioClient.waitForLink(link.code, signal) };
+    },
+    pull: (account) => account.pull(),
+  },
+  nuvio: {
+    name: 'Nuvio',
+    writable: true,
+    login: async (email, password, server) => NuvioClient.login(await discoverServer(server), email, password),
+    async startLink(address) {
+      const server = await discoverServer(address);
+      const link = await NuvioClient.startLink(server);
+      return { ...link, wait: (signal) => NuvioClient.waitForLink(server, link, signal) };
+    },
+    pull: (account) => account.pull(state.profile),
+  },
+  trakt: {
+    name: 'Trakt',
+    writable: false,
+    note: 'WatchFerry only reads from Trakt and never changes anything there. Trakt support is in testing, so for now only people invited to the test can sign in.',
+    async startLink() {
+      const link = await TraktClient.startLink();
+      return { ...link, wait: (signal) => TraktClient.waitForLink(link, signal) };
+    },
+    pull: (account) => account.pull(),
+  },
+};
+
 const LABELS = {
   library: ['Library', 'Saved movies and shows'],
   watched: ['Watched history', 'Movies and individual episodes'],
@@ -13,16 +51,12 @@ const LABELS = {
   addons: ['Addons', 'Including the configuration in their address'],
 };
 
-const DIRECTIONS = {
-  'to-nuvio': { label: 'Stremio to Nuvio', arrow: '→', targets: ['nuvio'] },
-  'to-stremio': { label: 'Nuvio to Stremio', arrow: '←', targets: ['stremio'] },
-  both: { label: 'Both ways', arrow: '⇄', targets: ['stremio', 'nuvio'] },
-};
-
 // Sessions live in this object only. Nothing is written to browser storage.
 const state = {
-  direction: 'to-nuvio',
-  accounts: { stremio: newAccount(), nuvio: newAccount() },
+  from: 'stremio',
+  to: 'nuvio',
+  twoWay: false,
+  accounts: Object.fromEntries(Object.keys(SERVICES).map((service) => [service, newAccount()])),
   profiles: [],
   profile: null,
   job: null, // { label, done, total, writing }
@@ -36,8 +70,13 @@ function newAccount() {
   return { client: null, busy: false, link: null, error: null };
 }
 
-const targets = () => DIRECTIONS[state.direction].targets;
-const targetNames = () => targets().map((target) => NAMES[target]).join(' and ');
+const nameOf = (service) => SERVICES[service].name;
+const canWriteBoth = () => SERVICES[state.from].writable && SERVICES[state.to].writable;
+const targets = () => (state.twoWay ? [state.from, state.to] : [state.to]);
+const sourceFor = (target) => (target === state.to ? state.from : state.to);
+const targetNames = () => targets().map(nameOf).join(' and ');
+/** Trakt has no addons, so there is nothing to say about them. */
+const shownCategories = () => CATEGORIES.filter((category) => category !== 'addons' || state.from !== 'trakt');
 const client = (service) => state.accounts[service].client;
 const number = (value) => value.toLocaleString();
 const messageOf = (error) => error?.message || 'Something went wrong';
@@ -66,20 +105,48 @@ function announce(text) {
 // ------------------------------------------------------------------ Direction
 
 function renderDirection() {
+  const side = (key, legend) =>
+    h('fieldset', { className: 'side' },
+      h('legend', {}, legend),
+      Object.entries(SERVICES).filter(([, { writable }]) => key === 'from' || writable).map(([service, { name }]) =>
+        h('label', {},
+          h('input', { id: `${key}-${service}`, type: 'radio', name: key, checked: state[key] === service, onchange: () => setSide(key, service) }),
+          h('span', {}, name),
+        )),
+    );
   document.getElementById('direction').replaceChildren(
     h('fieldset', { className: 'direction', disabled: Boolean(state.job) },
-      h('legend', {}, 'What to copy where'),
-      Object.entries(DIRECTIONS).map(([value, { label }]) =>
-        h('label', {},
-          h('input', { type: 'radio', name: 'direction', value, checked: value === state.direction, onchange: () => setDirection(value) }),
-          h('span', {}, label),
-        )),
+      side('from', 'Copy from'),
+      side('to', 'Copy to'),
+      h('label', { className: 'check' },
+        h('input', { id: 'two-way', type: 'checkbox', checked: state.twoWay, disabled: !canWriteBoth(), onchange: (event) => setTwoWay(event.target.checked) }),
+        h('span', {}, 'Copy both ways', !canWriteBoth() && h('span', { className: 'hint' }, `${nameOf(state.from)} can only be copied from`)),
+      ),
     ),
   );
 }
 
-function setDirection(direction) {
-  state.direction = direction;
+/** Picking the service that is on the other side swaps the two, unless the old one cannot be written to. */
+function setSide(side, service) {
+  const other = side === 'from' ? 'to' : 'from';
+  const previous = state[side];
+  state[side] = service;
+  if (state[other] === service) {
+    const swaps = other === 'from' || SERVICES[previous].writable;
+    state[other] = swaps ? previous : Object.keys(SERVICES).find((key) => SERVICES[key].writable && key !== service);
+  }
+  if (!canWriteBoth()) state.twoWay = false;
+  directionChanged(`${side}-${service}`);
+}
+
+function setTwoWay(twoWay) {
+  state.twoWay = twoWay;
+  directionChanged('two-way');
+}
+
+function directionChanged(focusId) {
+  renderDirection();
+  document.getElementById(focusId).focus();
   resetReview();
   renderAccounts();
 }
@@ -93,9 +160,9 @@ function renderAccounts() {
   const typed = new Map([...root.querySelectorAll('input')].map((input) => [inputKey(input), input.value]));
   const focused = document.activeElement?.matches('#accounts input') ? inputKey(document.activeElement) : null;
   root.replaceChildren(
-    accountCard('stremio'),
-    h('span', { className: 'arrow', ariaHidden: 'true' }, DIRECTIONS[state.direction].arrow),
-    accountCard('nuvio'),
+    accountCard(state.from),
+    h('span', { className: 'arrow', ariaHidden: 'true' }, state.twoWay ? '⇄' : '→'),
+    accountCard(state.to),
   );
   for (const input of root.querySelectorAll('input')) {
     const key = inputKey(input);
@@ -105,13 +172,13 @@ function renderAccounts() {
 }
 
 function accountCard(service) {
-  const role = state.direction === 'both' ? 'Copy to and from' : targets().includes(service) ? 'Copy to' : 'Copy from';
+  const role = state.twoWay ? 'Copy to and from' : targets().includes(service) ? 'Copy to' : 'Copy from';
   const account = state.accounts[service];
   let body;
   if (account.client) body = signedIn(service, account);
   else if (account.link) body = linking(service, account);
   else body = signInForm(service, account);
-  return h('div', { className: `panel account ${service}` }, h('div', {}, h('p', { className: 'role' }, role), h('h2', {}, NAMES[service])), body);
+  return h('div', { className: `panel account ${service}` }, h('div', {}, h('p', { className: 'role' }, role), h('h2', {}, nameOf(service))), body);
 }
 
 function signedIn(service, account) {
@@ -136,7 +203,7 @@ function signedIn(service, account) {
   return h(
     'div',
     { className: 'stack' },
-    h('p', {}, h('span', { className: 'muted' }, 'Signed in as '), h('span', { className: 'who' }, account.client.email)),
+    h('p', {}, h('span', { className: 'muted' }, 'Signed in as '), h('span', { className: 'who' }, account.client.user)),
     picker,
     button('Sign out', () => signOut(service), { className: 'link', disabled: Boolean(state.job) }),
   );
@@ -146,9 +213,9 @@ function linking(service, account) {
   return h(
     'div',
     { className: 'stack' },
-    h('p', {}, `Open ${NAMES[service]} and approve this code. This page continues by itself.`),
+    h('p', {}, `Open ${nameOf(service)} and approve this code. This page continues by itself.`),
     h('p', { className: 'code' }, account.link.code),
-    h('a', { className: 'button primary', href: account.link.url, target: '_blank', rel: 'noopener noreferrer' }, `Approve on ${NAMES[service]}`),
+    h('a', { className: 'button primary', href: account.link.url, target: '_blank', rel: 'noopener noreferrer' }, `Approve on ${nameOf(service)}`),
     button('Cancel', () => {
       account.link.controller.abort();
       account.link = null;
@@ -164,34 +231,31 @@ function signInForm(service, account) {
     h('summary', {}, 'Self-hosted server'),
     field('Server address', { name: 'server', type: 'text', placeholder: OFFICIAL_SERVER, inputMode: 'url', autocapitalize: 'none', spellcheck: false }),
   );
+  const { name, note, login } = SERVICES[service];
   const form = h(
     'form',
     {
       onsubmit: (event) => {
         event.preventDefault();
         const data = new FormData(form);
-        signIn(service, () => passwordLogin(service, data));
+        if (login) signIn(service, () => login(data.get('email').trim(), data.get('password'), data.get('server') ?? ''));
       },
     },
-    button(account.busy ? 'Connecting…' : `Sign in with a ${NAMES[service]} code`, () => {
+    button(account.busy ? 'Connecting…' : `Sign in with a ${name} code`, () => {
       const data = new FormData(form);
       startLink(service, data.get('server') ?? '');
     }, { className: 'primary', disabled: account.busy }),
-    h('p', { className: 'muted' }, 'or use your email and password'),
-    field('Email', { name: 'email', type: 'email', autocomplete: 'username', required: true }),
-    field('Password', { name: 'password', type: 'password', autocomplete: 'current-password', required: true }),
-    button('Sign in', null, { type: 'submit', disabled: account.busy }),
-    server || null,
+    note && h('p', { className: 'muted' }, note),
+    login && [
+      h('p', { className: 'muted' }, 'or use your email and password'),
+      field('Email', { name: 'email', type: 'email', autocomplete: 'username', required: true }),
+      field('Password', { name: 'password', type: 'password', autocomplete: 'current-password', required: true }),
+      button('Sign in', null, { type: 'submit', disabled: account.busy }),
+    ],
+    server,
     errorBox(account.error),
   );
   return form;
-}
-
-async function passwordLogin(service, data) {
-  const email = data.get('email').trim();
-  const password = data.get('password');
-  if (service === 'stremio') return StremioClient.login(email, password);
-  return NuvioClient.login(await discoverServer(data.get('server')), email, password);
 }
 
 async function signIn(service, connect) {
@@ -207,7 +271,7 @@ async function signIn(service, connect) {
     }
     account.client = connected;
     account.link = null;
-    announce(`Signed in to ${NAMES[service]}`);
+    announce(`Signed in to ${nameOf(service)}`);
     resetReview();
   } catch (error) {
     account.link = null;
@@ -218,20 +282,17 @@ async function signIn(service, connect) {
   }
 }
 
-function startLink(service, serverInput) {
+function startLink(service, server) {
   const account = state.accounts[service];
   return signIn(service, async () => {
-    const server = service === 'nuvio' ? await discoverServer(serverInput) : null;
-    const link = service === 'nuvio' ? await NuvioClient.startLink(server) : await StremioClient.startLink();
+    const link = await SERVICES[service].startLink(server);
     const controller = new AbortController();
     account.link = { ...link, controller };
     account.busy = false;
     renderAccounts();
-    announce(`Approve code ${link.code} on ${NAMES[service]}`);
+    announce(`Approve code ${link.code} on ${nameOf(service)}`);
     try {
-      return await (service === 'nuvio'
-        ? NuvioClient.waitForLink(server, link, controller.signal)
-        : StremioClient.waitForLink(link.code, controller.signal));
+      return await link.wait(controller.signal);
     } catch (error) {
       if (controller.signal.aborted) return null; // The user moved on; a late failure is not news.
       throw error;
@@ -256,7 +317,7 @@ function resetReview() {
 
 function renderReview() {
   const root = document.getElementById('review');
-  if (!client('stremio') || !client('nuvio')) return root.replaceChildren();
+  if (!client(state.from) || !client(state.to)) return root.replaceChildren();
   let content;
   if (state.job) content = panel(jobView());
   else if (state.result) content = panel(resultView());
@@ -293,6 +354,8 @@ function planView() {
     panel(
       targets().length > 1 && !nothing &&
         h('p', { className: 'muted' }, 'If you removed a title from one account, copying both ways brings it back from the other. To avoid that, untick Library under the account you removed it from.'),
+      targets().includes('nuvio') && !nothing &&
+        h('p', { className: 'muted' }, 'If you connected Trakt inside the Nuvio app, Nuvio shows Trakt’s library and progress by default. To see what you copy here, set Library Source to Nuvio Library and Watch Progress to Nuvio Sync in Nuvio’s tracking settings.'),
       !nothing && h('p', { className: 'muted' }, 'Next you see every change in detail. Nothing is written until you confirm there.'),
       h('div', { className: 'actions' },
         !nothing && button('Review the changes', () => showDetails(true), { className: 'primary' }),
@@ -304,15 +367,16 @@ function planView() {
 
 function targetPlan(target, plan) {
   return h('section', { className: `panel plan ${target}` },
-    h('h2', {}, !hasChanges(plan) ? `${NAMES[target]} already has everything` : `What ${NAMES[target]} is missing`),
-    h('ul', { className: 'rows' }, CATEGORIES.map((category) => categoryRow(target, plan, category))),
+    h('h2', {}, !hasChanges(plan) ? `${nameOf(target)} already has everything` : `What ${nameOf(target)} is missing`),
+    h('ul', { className: 'rows' }, shownCategories().map((category) => categoryRow(target, plan, category))),
     skippedView(plan),
   );
 }
 
 function categoryRow(target, plan, category) {
   const total = countOf(plan, category);
-  const [name, hint] = LABELS[category];
+  const [name, description] = LABELS[category];
+  const hint = category === 'library' && state.from === 'trakt' ? 'From your Trakt watchlist' : description;
   const approval = state.review.approvals[target];
   const approved = approval.count(plan, category);
   const id = `${target}-${category}`;
@@ -366,7 +430,7 @@ function detailedView() {
   const sections = targets().map((target) => {
     const own = groups.filter((group) => group.target === target);
     return h('section', { className: `panel changes ${target}` },
-      h('h3', {}, `Changes to ${NAMES[target]}`),
+      h('h3', {}, `Changes to ${nameOf(target)}`),
       own.length ? own.map((group) => group.element) : h('p', { className: 'muted' }, 'None: it already has everything.'),
       skippedView(plans[target]),
     );
@@ -473,12 +537,12 @@ function resultView() {
     h('h2', {}, short.length ? 'Copied, with some items missing' : 'Copied'),
     h('p', { className: 'done' },
       short.length
-        ? `The data was accepted, but some selected items do not show up yet: ${short.map((target) => `${number(left[target])} in ${NAMES[target]}`).join(', ')}. Compare again to retry them.`
+        ? `The data was accepted, but some selected items do not show up yet: ${short.map((target) => `${number(left[target])} in ${nameOf(target)}`).join(', ')}. Compare again to retry them.`
         : `Everything ${changed ? 'that was copied' : 'you selected'} is now in your ${targetNames()} ${targets().length > 1 ? 'accounts' : 'account'}. If an app is already open, restart it to see the changes.`,
     ),
     changed > 0 &&
       h('p', {}, `${number(changed)} ${changed === 1 ? 'change was' : 'changes were'} left out because the accounts moved on while you were reviewing. Compare again to review ${changed === 1 ? 'it' : 'them'}.`),
-    skipped.map((target) => h('div', {}, targets().length > 1 && h('p', { className: 'muted' }, `To ${NAMES[target]}`), skippedView(plans[target]))),
+    skipped.map((target) => h('div', {}, targets().length > 1 && h('p', { className: 'muted' }, `To ${nameOf(target)}`), skippedView(plans[target]))),
     h('div', { className: 'actions' }, button('Compare again', compare, { className: short.length ? 'primary' : '' })),
   ];
 }
@@ -486,20 +550,27 @@ function resultView() {
 // ------------------------------------------------------------------ Jobs
 
 async function pullBoth() {
-  const [stremio, nuvio] = await Promise.all([client('stremio').pull(), client('nuvio').pull(state.profile)]);
-  return { stremio, nuvio };
+  const services = [state.from, state.to];
+  const accounts = await Promise.all(services.map((service) => SERVICES[service].pull(client(service))));
+  return Object.fromEntries(services.map((service, index) => [service, accounts[index]]));
 }
 
 /** Plans every direction from the same reading of both accounts. */
-async function buildPlans({ stremio, nuvio }, resolver) {
+async function buildPlans(accounts, resolver) {
   const plans = {};
   for (const target of targets()) {
-    const report = (done, total) => setJob(`Working out what ${NAMES[target]} is missing`, done, total);
-    plans[target] = target === 'nuvio'
-      ? await planToNuvio(stremio, nuvio, resolver, report)
-      : await planToStremio(nuvio, stremio, resolver, report);
+    const report = (done, total) => setJob(`Working out what ${nameOf(target)} is missing`, done, total);
+    plans[target] = await planCopy(sourceFor(target), target, accounts, resolver, report);
   }
   return plans;
+}
+
+/** Metadata addons known to either account help to resolve episode lists. */
+async function findAddons({ stremio, nuvio }) {
+  // Stremio's own addons cover everything it holds, so copying only from there needs no others.
+  const rows = nuvio && !(state.from === 'stremio' && !state.twoWay) ? nuvio.addons : [];
+  const found = await mapLimit(rows, 6, async ({ url }) => ({ transportUrl: url, manifest: await fetchManifest(url) }));
+  return [...(stremio?.addons ?? []), ...found.filter((addon) => addon.manifest)];
 }
 
 function setJob(label, done = 0, total = 0, writing = state.job?.writing ?? false) {
@@ -540,11 +611,7 @@ function compare() {
   return runJob('Reading both accounts', async () => {
     state.result = null;
     const accounts = await pullBoth();
-    // Metadata addons known to either account help to resolve episode lists.
-    const nuvioAddons = targets().includes('stremio')
-      ? (await mapLimit(accounts.nuvio.addons, 6, async ({ url }) => ({ transportUrl: url, manifest: await fetchManifest(url) }))).filter((addon) => addon.manifest)
-      : [];
-    const resolver = new MetaResolver([...accounts.stremio.addons, ...nuvioAddons]);
+    const resolver = new MetaResolver(await findAddons(accounts));
     const plans = await buildPlans(accounts, resolver);
     const approvals = Object.fromEntries(targets().map((target) => [target, new Approval(plans[target])]));
     state.review = { resolver, plans, approvals, detailed: false };
@@ -569,16 +636,16 @@ function copy() {
     state.review = null;
     const finished = [];
     for (const target of targets()) {
-      setJob(`Copying to ${NAMES[target]}`, 0, 0, true);
-      const report = (label, done, total) => setJob(`Copying to ${NAMES[target]}: ${label.toLowerCase()}`, done, total);
+      setJob(`Copying to ${nameOf(target)}`, 0, 0, true);
+      const report = (label, done, total) => setJob(`Copying to ${nameOf(target)}: ${label.toLowerCase()}`, done, total);
       try {
         if (target === 'nuvio') await applyToNuvio(plans.nuvio, client('nuvio'), state.profile, report);
         else await applyToStremio(plans.stremio, client('stremio'), accounts.stremio.items, report);
       } catch (error) {
         const before = finished.length ? `${finished.join(' and ')} was updated, but copying` : 'Copying';
-        throw new Error(`${before} to ${NAMES[target]} stopped partway: ${messageOf(error)}. Compare again to see what is left.`);
+        throw new Error(`${before} to ${nameOf(target)} stopped partway: ${messageOf(error)}. Compare again to see what is left.`);
       }
-      finished.push(NAMES[target]);
+      finished.push(nameOf(target));
     }
 
     setJob('Checking the result', 0, 0, false);
@@ -600,7 +667,7 @@ function copy() {
 function downloadBackup(accounts) {
   const now = new Date().toISOString();
   const backup = { savedAt: now };
-  for (const target of targets()) backup[target] = target === 'nuvio' ? { profile: state.profile, ...accounts.nuvio } : accounts.stremio;
+  for (const target of targets()) backup[target] = target === 'nuvio' ? { profile: state.profile, ...accounts.nuvio } : accounts[target];
   const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
   h('a', { href: url, download: `watchferry-${targets().join('-and-')}-backup-${now.slice(0, 10)}.json` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);

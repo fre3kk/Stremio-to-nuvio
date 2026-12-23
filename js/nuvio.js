@@ -35,7 +35,7 @@ export class NuvioClient {
     if (!session?.access_token) throw new Error('Nuvio did not return a session');
     this.accessToken = session.access_token;
     this.refreshToken = session.refresh_token;
-    this.email = session.user?.email ?? this.email ?? 'Nuvio account';
+    this.user = session.user?.email ?? this.user ?? 'Nuvio account';
   }
 
   static async login(server, email, password) {
