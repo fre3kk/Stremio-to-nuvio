@@ -33,7 +33,11 @@ Not copied: Nuvio collections, catalog layout, app settings and plugins, and Tra
   One exception: if you finished something in Nuvio after pausing it in Stremio, its Stremio resume point is cleared.
 - **Both ways means both accounts end up with everything.** Removals are not synced: a title you removed on one side comes back
   if the other side still has it. It is a one-time copy, not continuous syncing.
-- **Sign-ins stay in memory** and are gone when the page closes. Episode lists are requested from Cinemeta and from your own
+- **Sign-ins last until you close the tab**, so refreshing the page keeps you connected. Tick **Stay signed in on this device** under
+  an account to keep it for later visits. Your browser then stores that service's access keys, never your password, and anyone
+  who can use that browser profile can use them. Some browsers bring a closed tab back with its sign-ins, so sign out on a shared
+  computer. A comparison is not kept: run it again after a refresh.
+- **Lookups are visible to metadata services.** Episode lists are requested from Cinemeta and from your own
   metadata addons, so those services see which titles are looked up.
 - **Dates of watched episodes are approximate** coming from Stremio, which stores one date per series.
 - **Some series can be skipped.** Stremio stores watched episodes as positions in an episode list. If no metadata addon returns
@@ -41,7 +45,7 @@ Not copied: Nuvio collections, catalog layout, app settings and plugins, and Tra
 - **Copying to Trakt cannot be undone here.** Views are added to your Trakt history, and removing them has to be done on Trakt.
   Trakt files a repeated view as another play, so WatchFerry skips what Trakt already has, never repeats a history request by
   itself, and leaves history unticked when it can tell that Trakt's lists may be incomplete or out of date. To notice that after a
-  reload, your browser remembers when you last copied to Trakt, and nothing else.
+  reload, your browser remembers when you last copied to Trakt.
 - **Trakt gets only dates that are known.** Stremio stores one per series, so earlier episodes are added without a date.
 - **Trakt's watchlist is for things you have not started.** Trakt removes a title from it once you watch any of it.
 - **Trakt data can differ slightly.** Trakt stores how far you got as a percentage, so resume points are approximate. It can
@@ -49,7 +53,7 @@ Not copied: Nuvio collections, catalog layout, app settings and plugins, and Tra
   cannot go to Stremio.
 - **Nuvio may show Trakt instead of what you copied.** With Trakt connected inside the Nuvio app, Nuvio reads library and progress
   from Trakt by default. Set *Library Source* to Nuvio Library and *Watch Progress* to Nuvio Sync to see its own data.
-- **Sign out of Trakt when you are done.** That withdraws WatchFerry's access. Closing the page only forgets the sign-in.
+- **Sign out of Trakt when you are done.** That withdraws WatchFerry's access. Closing the tab only forgets the sign-in.
 - **The backup file is for reference.** There is no restore button, and it contains addon addresses, which often include
   private keys.
 
@@ -84,6 +88,7 @@ it Production access. If you host your own copy, create your own app and put its
 | `js/plan.js` | The shape of a plan and shared helpers |
 | `js/changes.js` | Wording and approval of each change |
 | `js/stremio.js`, `js/nuvio.js`, `js/trakt.js` | API clients |
+| `js/session.js` | Saves sign-ins and choices in the browser, and renews sign-ins that expire |
 | `js/bitfield.js` | Stremio's watched-episode format |
 | `js/meta.js` | Title and episode list lookup |
 | `js/app.js` | Interface |

@@ -231,7 +231,7 @@ export function traktPlanner(account) {
 
       const gaps = historyGaps(account);
       if (plan.watched.some(({ rows }) => rows.some(({ key }) => unclear.has(key)))) plan.caution = 'The last copy to Trakt was interrupted, so it may already have some of these views.';
-      else if (account.copiedEarlier) plan.caution = 'WatchFerry copied to Trakt less than two hours ago, before this sign-in, and Trakt can take a while to show new views. It may already have some of these.';
+      else if (account.copiedEarlier) plan.caution = 'WatchFerry copied to Trakt less than two hours ago, before this page was loaded or in another tab, and Trakt can take a while to show new views. It may already have some of these.';
       else if (gaps.length) plan.caution = `${gaps.join('. ')}. Some of these views may already be there.`;
       return plan;
     },
