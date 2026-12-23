@@ -209,6 +209,53 @@ async function readServer({ uri, sections }, headers, label) {
     return { note: `dates are present; ${idNote(movies)}`, example: `For example: ${movies[0].title}, ${day(movies[0].lastViewedAt)}` };
   });
 
+  const kinds = {};
+  for (const { type, agent } of sections) kinds[`${type} (${agent ?? 'no agent'})`] = (kinds[`${type} (${agent ?? 'no agent'})`] ?? 0) + 1;
+  add(`${label}, libraries`, 'OK', Object.entries(kinds).map(([kind, count]) => `${count} × ${kind}`).join(', ') || 'none');
+
+  // The server can hold a watched movie as a mark on the title, as an entry in the play history, or both.
+  const movieLibraries = sections.filter(({ type }) => type === 'movie');
+  for (const [index, { key }] of movieLibraries.entries()) {
+    const name = `${label}, movie library ${index + 1}`;
+    await check(`${name}, marks`, async () => {
+      const sizeOf = async (filter) => {
+        const { totalSize, size } = await read(`/library/sections/${key}/all?type=${MOVIE}&${filter}${page(1)}`);
+        return totalSize ?? size ?? 0;
+      };
+      const { Metadata = [] } = await read(`/library/sections/${key}/all?type=${MOVIE}&unwatched=0&includeGuids=1&${page(50)}`);
+      const count = (test) => Metadata.filter(test).length;
+      return {
+        note:
+          `${await sizeOf('')} movies, ${await sizeOf('unwatched=0&')} watched according to the server; of ${Metadata.length} of those, ` +
+          `${count(({ viewCount }) => viewCount > 0)} have a view count and ${count(({ lastViewedAt }) => lastViewedAt > 0)} a date; ${idNote(Metadata)}`,
+      };
+    });
+    await check(`${name}, history`, () => describeHistory(`librarySectionID=${key}&`));
+  }
+
+  // On an owned server, account 1 is the owner.
+  await check(`${label}, history of the owner`, () => describeHistory('accountID=1&'));
+
+  async function describeHistory(filter) {
+    const { Metadata = [], totalSize } = await read(`/status/sessions/history/all?${filter}sort=viewedAt:desc&${page(300)}`);
+    if (!Metadata.length) return { status: 'NONE', note: 'No plays' };
+    const movies = Metadata.filter(({ type }) => type === 'movie');
+    const kept = movies.filter(({ ratingKey }) => ratingKey);
+    const accounts = new Set(Metadata.map(({ accountID }) => accountID)).size;
+    let looked = 'none of the movies link to a title';
+    if (kept.length) {
+      const keys = [...new Set(kept.map(({ ratingKey }) => ratingKey))].slice(0, 5);
+      const titles = await Promise.all(keys.map((key) => read(`/library/metadata/${key}?includeGuids=1`).then(({ Metadata: [title] = [] }) => title, () => null)));
+      const found = titles.filter(Boolean);
+      looked = `${found.length} of ${keys.length} movies looked up still exist, ${found.filter(({ viewCount }) => viewCount > 0).length} marked watched; ${idNote(found)}`;
+    }
+    return {
+      note:
+        `${totalSize ?? 'unknown number of'} plays; the latest ${Metadata.length} are by ${accounts} account${accounts === 1 ? '' : 's'} and include ` +
+        `${movies.length} movies, ${kept.length} linked to a title; ${looked}`,
+    };
+  }
+
   await check(`${label}, watched episodes`, async () => {
     const episodes = await find(EPISODE, '', isWatched);
     if (!episodes.length) return { status: 'NONE', note: 'No watched episode found' };
