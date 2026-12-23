@@ -1,7 +1,8 @@
 import { StremioClient } from './stremio.js';
 import { discoverServer, NuvioClient, OFFICIAL_SERVER } from './nuvio.js';
 import { MetaResolver } from './meta.js';
-import { applyToNuvio, applyToStremio, CATEGORIES, countOf, fetchManifest, planToNuvio, planToStremio } from './migrate.js';
+import { Approval, CATEGORIES, countOf, describeChange, typeLabel } from './changes.js';
+import { applyToNuvio, applyToStremio, fetchManifest, planToNuvio, planToStremio } from './migrate.js';
 import { mapLimit } from './http.js';
 
 const NAMES = { stremio: 'Stremio', nuvio: 'Nuvio' };
@@ -25,9 +26,9 @@ const state = {
   profiles: [],
   profile: null,
   job: null, // { label, done, total, writing }
-  review: null, // { resolver, plans: { [target]: plan }, selections: { [target]: { categories, addonUrls } } }
+  review: null, // { resolver, plans: { [target]: plan }, approvals: { [target]: Approval }, detailed }
   backup: true,
-  result: null, // { plans, left: { [target]: number } }
+  result: null, // { plans, left: { [target]: number }, changed }
   error: null,
 };
 
@@ -259,7 +260,7 @@ function renderReview() {
   let content;
   if (state.job) content = panel(jobView());
   else if (state.result) content = panel(resultView());
-  else if (state.review) content = planView();
+  else if (state.review) content = state.review.detailed ? detailedView() : planView();
   else {
     content = panel([
       h('h2', {}, 'Compare the accounts'),
@@ -268,10 +269,10 @@ function renderReview() {
       h('div', { className: 'actions' }, button('Compare accounts', compare, { className: 'primary' })),
     ]);
   }
-  root.replaceChildren(...[content].flat());
+  root.replaceChildren(...[content].flat(Infinity));
 }
 
-const panel = (...children) => h('div', { className: 'panel' }, children.flat());
+const panel = (...children) => h('div', { className: 'panel' }, children);
 
 function jobView() {
   const { label, done, total } = state.job;
@@ -282,30 +283,19 @@ function jobView() {
   ];
 }
 
-function selectedCount(plan, category, { categories, addonUrls }) {
-  if (!categories.has(category)) return 0;
-  return category === 'addons' ? plan.addons.filter((addon) => addonUrls.has(addon.url)).length : countOf(plan, category);
-}
-
-const selectedTotal = (plan, selection) => CATEGORIES.reduce((sum, category) => sum + selectedCount(plan, category, selection), 0);
+const hasChanges = (plan) => CATEGORIES.some((category) => plan[category].length > 0);
 
 function planView() {
-  const { plans, selections } = state.review;
-  const chosen = targets().reduce((sum, target) => sum + selectedTotal(plans[target], selections[target]), 0);
-  const nothing = targets().every((target) => CATEGORIES.every((category) => countOf(plans[target], category) === 0));
+  const { plans } = state.review;
+  const nothing = !targets().some((target) => hasChanges(plans[target]));
   return [
     h('div', { className: 'plans' }, targets().map((target) => targetPlan(target, plans[target]))),
     panel(
       targets().length > 1 && !nothing &&
         h('p', { className: 'muted' }, 'If you removed a title from one account, copying both ways brings it back from the other. To avoid that, untick Library under the account you removed it from.'),
-      errorBox(state.error),
-      !nothing &&
-        h('label', { className: 'check' },
-          h('input', { type: 'checkbox', checked: state.backup, onchange: (event) => (state.backup = event.target.checked) }),
-          `First download a copy of my current ${targetNames()} data (JSON, contains private addon addresses)`,
-        ),
+      !nothing && h('p', { className: 'muted' }, 'Next you see every change in detail. Nothing is written until you confirm there.'),
       h('div', { className: 'actions' },
-        !nothing && button(`Copy ${number(chosen)} ${chosen === 1 ? 'item' : 'items'} to ${targetNames()}`, copy, { className: 'primary', disabled: chosen === 0 }),
+        !nothing && button('Review the changes', () => showDetails(true), { className: 'primary' }),
         button('Compare again', compare),
       ),
     ),
@@ -313,9 +303,8 @@ function planView() {
 }
 
 function targetPlan(target, plan) {
-  const nothing = CATEGORIES.every((category) => countOf(plan, category) === 0);
   return h('section', { className: `panel plan ${target}` },
-    h('h2', {}, nothing ? `${NAMES[target]} already has everything` : `What ${NAMES[target]} is missing`),
+    h('h2', {}, !hasChanges(plan) ? `${NAMES[target]} already has everything` : `What ${NAMES[target]} is missing`),
     h('ul', { className: 'rows' }, CATEGORIES.map((category) => categoryRow(target, plan, category))),
     skippedView(plan),
   );
@@ -324,28 +313,20 @@ function targetPlan(target, plan) {
 function categoryRow(target, plan, category) {
   const total = countOf(plan, category);
   const [name, hint] = LABELS[category];
-  const { categories, addonUrls } = state.review.selections[target];
-  const toggle = (set, key) => (event) => {
-    if (event.target.checked) set.add(key);
-    else set.delete(key);
-    const { id } = event.target;
+  const approval = state.review.approvals[target];
+  const approved = approval.count(plan, category);
+  const id = `${target}-${category}`;
+  const toggle = (event) => {
+    approval.set(category, plan[category], event.target.checked);
     renderReview();
     document.getElementById(id)?.focus();
   };
-  const showAddons = category === 'addons' && total > 0 && categories.has('addons');
   return h('li', {},
     h('label', { className: 'row' },
-      h('input', { id: `${target}-${category}`, type: 'checkbox', checked: total > 0 && categories.has(category), disabled: total === 0, onchange: toggle(categories, category) }),
+      h('input', { id, type: 'checkbox', checked: total > 0 && approved === total, indeterminate: approved > 0 && approved < total, disabled: total === 0, onchange: toggle }),
       h('span', { className: 'name' }, name, h('span', { className: 'hint' }, hint)),
       h('span', { className: 'count' }, h('strong', {}, number(total)), ' to add', h('span', { className: 'hint' }, `${number(plan.present[category])} already there`)),
     ),
-    showAddons &&
-      h('ul', { className: 'choices' }, plan.addons.map((addon, index) =>
-        h('li', {}, h('label', { className: 'check' },
-          h('input', { id: `${target}-addon-${index}`, type: 'checkbox', checked: addonUrls.has(addon.url), onchange: toggle(addonUrls, addon.url) }),
-          h('span', {}, addon.name, ' ', h('span', { className: 'host' }, new URL(addon.url).host)),
-        )),
-      )),
   );
 }
 
@@ -357,8 +338,135 @@ function skippedView({ skipped }) {
   );
 }
 
+// ------------------------------------------------------------------ Every change in detail
+
+function showDetails(detailed) {
+  state.review.detailed = detailed;
+  state.error = null;
+  renderReview();
+  const heading = document.querySelector('#review h2');
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  document.getElementById('review').scrollIntoView();
+}
+
+/**
+ * Lists every change with its own checkbox. Libraries can hold thousands of titles, so ticking and
+ * searching update the existing elements instead of rendering the page again.
+ */
+function detailedView() {
+  const { plans, approvals } = state.review;
+  const groups = targets().flatMap((target) =>
+    CATEGORIES.filter((category) => plans[target][category].length).map((category) => changeGroup(target, category, () => refresh())),
+  );
+  const search = h('input', { type: 'search', placeholder: 'Title, season or addon', autocomplete: 'off', oninput: () => refresh() });
+  const noMatch = h('p', { className: 'muted', hidden: true }, 'No change matches your search.');
+  const confirm = button('', copy, { className: 'primary' });
+
+  const sections = targets().map((target) => {
+    const own = groups.filter((group) => group.target === target);
+    return h('section', { className: `panel changes ${target}` },
+      h('h3', {}, `Changes to ${NAMES[target]}`),
+      own.length ? own.map((group) => group.element) : h('p', { className: 'muted' }, 'None: it already has everything.'),
+      skippedView(plans[target]),
+    );
+  });
+
+  function refresh() {
+    const query = search.value.trim().toLowerCase();
+    const matches = groups.map((group) => group.refresh(query)).some(Boolean);
+    noMatch.hidden = matches;
+    const chosen = groups.reduce((sum, { target, category }) => sum + approvals[target].count(plans[target], category), 0);
+    confirm.textContent = chosen ? `Copy ${number(chosen)} ${chosen === 1 ? 'item' : 'items'} to ${targetNames()}` : 'Nothing selected';
+    confirm.disabled = chosen === 0;
+  }
+  refresh();
+
+  return [
+    panel(
+      h('h2', {}, 'Review every change'),
+      h('p', { className: 'muted' }, 'Nothing has been written yet. Untick what you do not want, then confirm at the bottom.'),
+      h('label', { className: 'field' }, 'Search the changes', search),
+      noMatch,
+    ),
+    sections,
+    h('div', { className: 'panel confirm' },
+      errorBox(state.error),
+      h('label', { className: 'check' },
+        h('input', { type: 'checkbox', checked: state.backup, onchange: (event) => (state.backup = event.target.checked) }),
+        h('span', {}, 'Download a backup first', h('span', { className: 'hint' }, `Your current ${targetNames()} data as JSON, including private addon addresses`)),
+      ),
+      h('div', { className: 'actions' }, confirm, button('Back', () => showDetails(false))),
+    ),
+  ];
+}
+
+const OPEN_LIMIT = 50;
+
+/** One category for one account. `refresh(query)` returns whether anything in it matches. */
+function changeGroup(target, category, onChange) {
+  const plan = state.review.plans[target];
+  const approval = state.review.approvals[target];
+  const entries = plan[category].toSorted((a, b) => a.name.localeCompare(b.name));
+  const rows = entries.map((entry) => {
+    const lines = describeChange(category, entry);
+    const box = h('input', {
+      type: 'checkbox',
+      onchange: () => {
+        approval.set(category, [entry], box.checked);
+        onChange();
+      },
+    });
+    const element = h('li', {},
+      h('label', { className: 'change' },
+        box,
+        h('span', { className: 'title' }, entry.name, ' ', category !== 'addons' && h('span', { className: 'type' }, typeLabel(entry.type))),
+        h('span', { className: 'effect' }, lines.map((line) => h('span', {}, line))),
+      ),
+    );
+    return { entry, box, element, text: [entry.name, typeLabel(entry.type), ...lines].join(' ').toLowerCase() };
+  });
+
+  const visible = () => rows.filter((row) => !row.element.hidden);
+  const all = h('input', {
+    type: 'checkbox',
+    onchange: () => {
+      approval.set(category, visible().map((row) => row.entry), all.checked);
+      onChange();
+    },
+  });
+  const allLabel = h('span', {});
+  const count = h('span', { className: 'muted' });
+  const element = h('details', { open: rows.length <= OPEN_LIMIT },
+    h('summary', {}, h('strong', {}, LABELS[category][0]), ' ', count),
+    h('label', { className: 'check all' }, all, allLabel),
+    h('ul', { className: 'change-list' }, rows.map((row) => row.element)),
+  );
+
+  let lastQuery = '';
+  function refresh(query) {
+    if (query !== lastQuery) {
+      for (const row of rows) row.element.hidden = !row.text.includes(query);
+      // Matches inside a closed list would be invisible.
+      if (query) element.open = true;
+      lastQuery = query;
+    }
+    for (const { box, entry } of rows) box.checked = approval.has(category, entry);
+    const shown = visible();
+    const ticked = shown.filter((row) => row.box.checked).length;
+    all.checked = shown.length > 0 && ticked === shown.length;
+    all.indeterminate = ticked > 0 && ticked < shown.length;
+    allLabel.textContent = query ? `All ${number(shown.length)} matching` : 'All';
+    count.textContent = `${number(approval.count(plan, category))} of ${number(countOf(plan, category))} selected`;
+    element.hidden = shown.length === 0;
+    return shown.length > 0;
+  }
+
+  return { target, category, element, refresh };
+}
+
 function resultView() {
-  const { left, plans } = state.result;
+  const { left, plans, changed } = state.result;
   const short = targets().filter((target) => left[target] > 0);
   const skipped = targets().filter((target) => plans[target].skipped.length);
   return [
@@ -366,8 +474,10 @@ function resultView() {
     h('p', { className: 'done' },
       short.length
         ? `The data was accepted, but some selected items do not show up yet: ${short.map((target) => `${number(left[target])} in ${NAMES[target]}`).join(', ')}. Compare again to retry them.`
-        : `Everything you selected is now in your ${targetNames()} ${targets().length > 1 ? 'accounts' : 'account'}. If an app is already open, restart it to see the changes.`,
+        : `Everything ${changed ? 'that was copied' : 'you selected'} is now in your ${targetNames()} ${targets().length > 1 ? 'accounts' : 'account'}. If an app is already open, restart it to see the changes.`,
     ),
+    changed > 0 &&
+      h('p', {}, `${number(changed)} ${changed === 1 ? 'change was' : 'changes were'} left out because the accounts moved on while you were reviewing. Compare again to review ${changed === 1 ? 'it' : 'them'}.`),
     skipped.map((target) => h('div', {}, targets().length > 1 && h('p', { className: 'muted' }, `To ${NAMES[target]}`), skippedView(plans[target]))),
     h('div', { className: 'actions' }, button('Compare again', compare, { className: short.length ? 'primary' : '' })),
   ];
@@ -436,20 +546,23 @@ function compare() {
       : [];
     const resolver = new MetaResolver([...accounts.stremio.addons, ...nuvioAddons]);
     const plans = await buildPlans(accounts, resolver);
-    const selections = {};
-    for (const target of targets()) {
-      selections[target] = { categories: new Set(CATEGORIES), addonUrls: new Set(plans[target].addons.map((addon) => addon.url)) };
-    }
-    state.review = { resolver, plans, selections };
+    const approvals = Object.fromEntries(targets().map((target) => [target, new Approval(plans[target])]));
+    state.review = { resolver, plans, approvals, detailed: false };
   });
 }
 
 function copy() {
   return runJob('Checking for recent changes', async () => {
-    const { resolver, selections } = state.review;
-    // Read again so anything watched since the comparison is respected, not overwritten.
+    const { resolver, approvals } = state.review;
+    // Read again so anything watched since the comparison is respected, then keep only what was reviewed.
     const accounts = await pullBoth();
     const plans = await buildPlans(accounts, resolver);
+    let changed = 0;
+    for (const target of targets()) {
+      const reviewed = approvals[target].filter(plans[target]);
+      plans[target] = reviewed.plan;
+      changed += reviewed.changed;
+    }
     if (state.backup) downloadBackup(accounts);
 
     // From here on the comparison is outdated, whatever happens.
@@ -459,8 +572,8 @@ function copy() {
       setJob(`Copying to ${NAMES[target]}`, 0, 0, true);
       const report = (label, done, total) => setJob(`Copying to ${NAMES[target]}: ${label.toLowerCase()}`, done, total);
       try {
-        if (target === 'nuvio') await applyToNuvio(plans.nuvio, client('nuvio'), state.profile, selections.nuvio, report);
-        else await applyToStremio(plans.stremio, client('stremio'), accounts.stremio.items, selections.stremio, report);
+        if (target === 'nuvio') await applyToNuvio(plans.nuvio, client('nuvio'), state.profile, report);
+        else await applyToStremio(plans.stremio, client('stremio'), accounts.stremio.items, report);
       } catch (error) {
         const before = finished.length ? `${finished.join(' and ')} was updated, but copying` : 'Copying';
         throw new Error(`${before} to ${NAMES[target]} stopped partway: ${messageOf(error)}. Compare again to see what is left.`);
@@ -471,8 +584,11 @@ function copy() {
     setJob('Checking the result', 0, 0, false);
     try {
       const after = await buildPlans(await pullBoth(), resolver);
-      const left = Object.fromEntries(targets().map((target) => [target, selectedTotal(after[target], selections[target])]));
-      state.result = { left, plans };
+      const left = Object.fromEntries(targets().map((target) => {
+        const written = new Approval(plans[target]);
+        return [target, CATEGORIES.reduce((sum, category) => sum + written.count(after[target], category), 0)];
+      }));
+      state.result = { left, plans, changed };
     } catch (error) {
       throw new Error(`Everything was sent, but the result could not be checked: ${messageOf(error)}. Compare again to verify.`);
     }

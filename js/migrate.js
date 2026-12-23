@@ -1,11 +1,12 @@
 // Planning is separate from writing: `plan*` compares both accounts and returns what is missing on the
 // target, `apply*` writes it. Plans only ever add or advance; nothing on the target is deleted.
+//
+// A plan holds one entry per title or addon in each category: `{ id, name, type, count, detail, … }`.
+// `detail` is what the person reviews (see changes.js); the remaining fields are what gets written.
 
 import { mapLimit, requestJson } from './http.js';
 import { decodeWatched, encodeWatched, episodeOf, isEmptyWatched, parseWatched, seasonOf, sortVideos } from './bitfield.js';
 import { isLocalAddon, normalizeAddonUrl } from './addon-url.js';
-
-export const CATEGORIES = ['library', 'watched', 'progress', 'addons'];
 
 const META_CONCURRENCY = 6;
 const FINISHED_FRACTION = 0.9;
@@ -19,6 +20,14 @@ const watchedKey = (id, season, episode) => `${id}|${season ?? ''}|${episode ?? 
 const progressKey = (id, season, episode) => (season !== null && episode !== null ? `${id}_s${season}e${episode}` : id);
 /** When a Stremio record's resume point was set, or 0 without any activity. */
 const resumeTime = ({ _mtime, state } = {}) => ms(state?.lastWatched) || (state?.timeOffset > 0 ? ms(_mtime) : 0);
+/** Season and episode from a standard video id such as `tt0903747:1:2`. */
+function episodeFromId(videoId) {
+  const [, season, episode] = String(videoId).match(/^tt\d+:(\d+):(\d+)$/) ?? [];
+  return { season: season ? Number(season) : null, episode: episode ? Number(episode) : null };
+}
+/** A Stremio record's resume point in the form shown for review, or null without one. */
+const resumePoint = ({ state } = {}) =>
+  state?.timeOffset >= MIN_POSITION_MS ? { ...episodeFromId(state.video_id), position: Math.round(state.timeOffset) } : null;
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
 function newPlan() {
@@ -56,37 +65,47 @@ export async function planToNuvio(stremio, nuvio, resolver, onProgress = () => {
   const items = stremio.items.filter((item) => item?._id && item.state && item.type !== 'other');
   const inLibrary = new Set(nuvio.library.map((row) => row.content_id));
   const watchedAt = new Map(nuvio.watched.map((row) => [watchedKey(row.content_id, row.season, row.episode), row.watched_at]));
-  const progressAt = new Map(
-    nuvio.progress.map((row) => [row.progress_key || progressKey(row.content_id, row.season ?? null, row.episode ?? null), row.last_watched]),
+  const progressRows = new Map(
+    nuvio.progress.map((row) => [row.progress_key || progressKey(row.content_id, row.season ?? null, row.episode ?? null), row]),
   );
+  const add = (category, item, detail, rows) =>
+    plan[category].push({ id: item._id, name: item.name || item._id, type: item.type, count: rows.length, detail, rows });
 
   for (const item of items) {
     if (item.removed || item.temp) continue;
     if (inLibrary.has(item._id)) plan.present.library++;
-    else plan.library.push(toNuvioLibraryRow(item));
+    else add('library', item, {}, [toNuvioLibraryRow(item)]);
   }
 
-  const addWatched = (item, season, episode, time) => {
-    if (watchedAt.has(watchedKey(item._id, season, episode))) return void plan.present.watched++;
-    plan.watched.push({ content_id: item._id, content_type: item.type, title: item.name ?? '', season, episode, watched_at: time });
+  /** `seen` lists what was watched as `{ season, episode, time }`, oldest first. */
+  const addWatched = (item, seen) => {
+    const missing = seen.filter(({ season, episode }) => !watchedAt.has(watchedKey(item._id, season, episode)));
+    plan.present.watched += seen.length - missing.length;
+    if (!missing.length) return;
+    const rows = missing.map(({ season, episode, time }) => ({
+      content_id: item._id,
+      content_type: item.type,
+      title: item.name ?? '',
+      season,
+      episode,
+      watched_at: time,
+    }));
+    const episodes = missing[0].season === null ? null : missing.map(({ season, episode }) => [season, episode]);
+    add('watched', item, { episodes, time: missing.at(-1).time }, rows);
   };
 
   const addProgress = (item, videoId, season, episode) => {
     const key = progressKey(item._id, season, episode);
     const time = resumeTime(item);
+    const existing = progressRows.get(key);
     const finishedLater = watchedAt.get(watchedKey(item._id, season, episode)) > time;
-    if (progressAt.get(key) >= time || finishedLater) return void plan.present.progress++;
-    plan.progress.push({
-      content_id: item._id,
-      content_type: item.type,
-      video_id: videoId,
-      season,
-      episode,
-      position: Math.min(Math.round(item.state.timeOffset), Math.round(item.state.duration)),
-      duration: Math.round(item.state.duration),
-      last_watched: time,
-      progress_key: key,
-    });
+    if (existing?.last_watched >= time || finishedLater) return void plan.present.progress++;
+    const duration = Math.round(item.state.duration);
+    const position = Math.min(Math.round(item.state.timeOffset), duration);
+    const before = existing ? { season, episode, position: existing.position } : null;
+    add('progress', item, { season, episode, position, duration, time, before }, [
+      { content_id: item._id, content_type: item.type, video_id: videoId, season, episode, position, duration, last_watched: time, progress_key: key },
+    ]);
   };
 
   let done = 0;
@@ -97,7 +116,9 @@ export async function planToNuvio(stremio, nuvio, resolver, onProgress = () => {
 
     if (isSingle) {
       const live = item.type === 'tv' || item.type === 'channel';
-      if (state.timesWatched > 0 && item.type !== 'series' && !live) addWatched(item, null, null, ms(state.lastWatched) || ms(item._mtime));
+      if (state.timesWatched > 0 && item.type !== 'series' && !live) {
+        addWatched(item, [{ season: null, episode: null, time: ms(state.lastWatched) || ms(item._mtime) }]);
+      }
       if (hasProgress && item.type !== 'series' && !live) addProgress(item, state.video_id || item._id, null, null);
     } else {
       await readSeries(item, hasProgress);
@@ -115,8 +136,8 @@ export async function planToNuvio(stremio, nuvio, resolver, onProgress = () => {
       damaged = true;
     }
     // Standard ids already spell out season and episode, so they need no lookup.
-    const spelled = hasProgress ? String(state.video_id).match(/^tt\d+:(\d+):(\d+)$/) : null;
-    const episodes = anchor || (hasProgress && !spelled) ? await resolveEpisodes(resolver, item.type, item._id, anchor) : null;
+    const spelled = episodeFromId(state.video_id);
+    const episodes = anchor || (hasProgress && spelled.season === null) ? await resolveEpisodes(resolver, item.type, item._id, anchor) : null;
 
     if (damaged) {
       plan.skipped.push({ category: 'watched', name: item.name, reason: 'Stremio’s watched data for it is unreadable' });
@@ -127,13 +148,13 @@ export async function planToNuvio(stremio, nuvio, resolver, onProgress = () => {
       const seen = episodes.videos.filter((video, index) => flags[index] && seasonOf(video) !== null && episodeOf(video) !== null);
       const latest = ms(state.lastWatched) || ms(item._mtime);
       // Stremio keeps one date per series. Spacing episodes a second apart keeps them in viewing order.
-      seen.forEach((video, index) => addWatched(item, seasonOf(video), episodeOf(video), latest - (seen.length - 1 - index) * 1000));
+      const time = (index) => latest - (seen.length - 1 - index) * 1000;
+      addWatched(item, seen.map((video, index) => ({ season: seasonOf(video), episode: episodeOf(video), time: time(index) })));
     }
 
     if (!hasProgress) return;
     const video = episodes?.videos.find((candidate) => candidate.id === state.video_id);
-    const season = video ? seasonOf(video) : spelled ? Number(spelled[1]) : null;
-    const episode = video ? episodeOf(video) : spelled ? Number(spelled[2]) : null;
+    const { season, episode } = video ? { season: seasonOf(video), episode: episodeOf(video) } : spelled;
     if (season !== null && episode !== null) addProgress(item, state.video_id, season, episode);
     else plan.skipped.push({ category: 'progress', name: item.name, reason: 'the episode being watched could not be identified' });
   }
@@ -163,6 +184,8 @@ function toNuvioLibraryRow(item) {
   };
 }
 
+const addonEntry = (name, url, manifest) => ({ id: url, name, type: 'addon', count: 1, detail: { host: new URL(url).host }, url, manifest });
+
 function planAddonsToNuvio(plan, addons, nuvio) {
   const known = new Set(nuvio.addons.map((row) => normalizeAddonUrl(row.url)));
   for (const { manifest, transportUrl } of addons) {
@@ -172,18 +195,19 @@ function planAddonsToNuvio(plan, addons, nuvio) {
     else if (nuvio.sharesAddons) plan.skipped.push({ category: 'addons', name, reason: 'this profile uses the main profile’s addons' });
     else if (isLocalAddon(url)) plan.skipped.push({ category: 'addons', name, reason: 'it only runs inside the Stremio desktop app' });
     else if (!/\/manifest\.json(\?|$)/.test(transportUrl)) plan.skipped.push({ category: 'addons', name, reason: 'it uses a legacy addon format' });
-    else plan.addons.push({ name, url });
+    else plan.addons.push(addonEntry(name, url));
     known.add(url);
   }
 }
 
-export async function applyToNuvio(plan, client, profile, { categories, addonUrls }, onProgress = () => {}) {
+export async function applyToNuvio(plan, client, profile, onProgress = () => {}) {
+  const rows = (category) => plan[category].flatMap((entry) => entry.rows);
   const report = (label) => (done, total) => onProgress(label, done, total);
-  if (categories.has('library')) await client.pushLibrary(profile, plan.library, report('Library'));
-  if (categories.has('watched')) await client.pushWatched(profile, plan.watched, report('Watched history'));
-  if (categories.has('progress')) await client.pushProgress(profile, plan.progress, report('Continue watching'));
+  await client.pushLibrary(profile, rows('library'), report('Library'));
+  await client.pushWatched(profile, rows('watched'), report('Watched history'));
+  await client.pushProgress(profile, rows('progress'), report('Continue watching'));
 
-  const addons = categories.has('addons') ? plan.addons.filter((addon) => addonUrls.has(addon.url)) : [];
+  const { addons } = plan;
   if (addons.length) {
     const current = await client.pullAddons(profile);
     const known = new Set(current.map((row) => normalizeAddonUrl(row.url)));
@@ -227,18 +251,18 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
     const isSeries = entry.type === 'series' || entry.watched.some((row) => row.season != null);
     const name = entry.library?.name || entry.watched.find((row) => row.title)?.title || record?.name || entry.id;
     const edits = [];
-    const add = (category, count, edit) => edits.push({ category, count, edit });
+    const add = (category, count, detail, edit) => edits.push({ category, count, detail, edit });
 
     if (entry.library) {
       if (record && !record.removed && !record.temp) plan.present.library++;
-      else add('library', 1, (item) => Object.assign(item, { removed: false, temp: false }));
+      else add('library', 1, { returns: Boolean(record?.removed && !record.temp) }, (item) => Object.assign(item, { removed: false, temp: false }));
     }
     if (entry.watched.length) {
       if (isSeries) await planEpisodes(entry, record, name, add);
       else if (record?.state?.timesWatched > 0) plan.present.watched++;
       else {
         const time = entry.watched[0].watched_at;
-        add('watched', 1, (item) => {
+        add('watched', 1, { episodes: null, time, clears: time > resumeTime(record) ? resumePoint(record) : null }, (item) => {
           item.state.timesWatched = 1;
           recordHistory(item, time, time);
         });
@@ -250,7 +274,7 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
     // A brand-new record needs a title and a poster; history rows do not carry them.
     const meta = !record && !entry.library?.name ? await resolver.resolve(entry.type, entry.id) : null;
     const create = () => newStremioRecord(entry, meta?.name ?? name, meta?.poster);
-    for (const { category, count, edit } of edits) plan[category].push({ id: entry.id, name: meta?.name ?? name, count, create, edit });
+    for (const edit of edits) plan[edit.category].push({ id: entry.id, name: meta?.name ?? name, type: record?.type ?? entry.type, create, ...edit });
   }
 
   async function planEpisodes(entry, record, name, add) {
@@ -270,7 +294,7 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
     const ids = episodes.videos.map((video) => video.id);
     const flags = anchor ? await decodeWatched(record.state.watched, ids) : ids.map(() => false);
     const indexes = new Map(episodes.videos.map((video, index) => [`${seasonOf(video)}|${episodeOf(video)}`, index]));
-    let added = 0;
+    const added = [];
     let unknown = 0;
     let latest = 0;
     let resumedWatchedAt = 0;
@@ -281,16 +305,17 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
       else if (flags[index]) plan.present.watched++;
       else {
         flags[index] = true;
-        added++;
+        added.push([row.season, row.episode]);
         latest = Math.max(latest, row.watched_at);
       }
     }
     if (unknown) skip(`${plural(unknown, 'episode')} not found in the episode list`);
-    if (!added) return;
+    if (!added.length) return;
     const serialized = await encodeWatched(flags, ids);
-    add('watched', added, (item) => {
+    const clears = resumedWatchedAt > resumeTime(record) ? resumePoint(record) : null;
+    add('watched', added.length, { episodes: added, time: latest, clears }, (item) => {
       item.state.watched = serialized;
-      item.state.timesWatched = (item.state.timesWatched ?? 0) + added;
+      item.state.timesWatched = (item.state.timesWatched ?? 0) + added.length;
       recordHistory(item, latest, resumedWatchedAt);
     });
   }
@@ -303,7 +328,8 @@ export async function planToStremio(nuvio, stremio, resolver, onProgress = () =>
     );
     if (finished) return;
     if (resumeTime(record) >= time) return void plan.present.progress++;
-    add('progress', 1, (item) => {
+    const { season = null, episode = null } = progress;
+    add('progress', 1, { season, episode, position, duration, time, before: resumePoint(record) }, (item) => {
       item.state.video_id = progress.video_id;
       item.state.timeOffset = Math.round(position);
       item.state.duration = Math.round(duration);
@@ -384,7 +410,7 @@ async function planAddonsToStremio(plan, rows, addons) {
   const manifests = await mapLimit(missing, META_CONCURRENCY, ({ url }) => fetchManifest(url));
   missing.forEach((addon, index) => {
     const manifest = manifests[index];
-    if (manifest) plan.addons.push({ name: manifest.name, url: addon.url, manifest });
+    if (manifest) plan.addons.push(addonEntry(manifest.name, addon.url, manifest));
     else plan.skipped.push({ category: 'addons', name: addon.name, reason: 'its address did not answer with a manifest' });
   });
 }
@@ -398,12 +424,11 @@ export async function fetchManifest(url) {
   }
 }
 
-/** Merges the selected edits into complete Stremio records. */
-export function buildStremioChanges(plan, items, categories, now = Date.now()) {
+/** Merges the planned edits into complete Stremio records. */
+export function buildStremioChanges(plan, items, now = Date.now()) {
   const records = new Map(items.map((item) => [item._id, item]));
   const changes = new Map();
   for (const category of ['library', 'watched', 'progress']) {
-    if (!categories.has(category)) continue;
     for (const { id, create, edit } of plan[category]) {
       if (!changes.has(id)) changes.set(id, records.has(id) ? structuredClone(records.get(id)) : create());
       const item = changes.get(id);
@@ -417,11 +442,11 @@ export function buildStremioChanges(plan, items, categories, now = Date.now()) {
   return [...changes.values()];
 }
 
-export async function applyToStremio(plan, client, items, { categories, addonUrls }, onProgress = () => {}) {
-  const changes = buildStremioChanges(plan, items, categories);
+export async function applyToStremio(plan, client, items, onProgress = () => {}) {
+  const changes = buildStremioChanges(plan, items);
   await client.pushItems(changes, (done, total) => onProgress('Titles', done, total));
 
-  const addons = categories.has('addons') ? plan.addons.filter((addon) => addonUrls.has(addon.url)) : [];
+  const { addons } = plan;
   if (addons.length) {
     const current = await client.pullAddons();
     const known = new Set(current.map((addon) => normalizeAddonUrl(addon.transportUrl)));
@@ -432,6 +457,3 @@ export async function applyToStremio(plan, client, items, { categories, addonUrl
     onProgress('Addons', addons.length, addons.length);
   }
 }
-
-/** Number of things a category would write. Series count per episode. */
-export const countOf = (plan, category) => plan[category].reduce((sum, entry) => sum + (entry.count ?? 1), 0);

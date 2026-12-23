@@ -33,7 +33,10 @@ On a free GitHub plan, Pages needs a public repository. The published page is pu
 1. Sign in to both accounts, with a code you approve on the service's own site or with email and password.
 2. Pick a direction (Stremio to Nuvio, Nuvio to Stremio, or both ways) and the Nuvio profile, then **Compare accounts**.
    Nothing is written yet.
-3. Choose what each account should receive. The page re-reads both accounts before writing and checks the result afterwards.
+3. **Review the changes.** Every title is listed with what happens to it: which episodes get marked, where a resume point moves
+   from and to, which addon is added. Search the list and untick anything you do not want.
+4. Confirm. The page re-reads both accounts, writes only changes that are still exactly as you reviewed them, and checks the
+   result afterwards.
 
 ## What to expect
 
@@ -54,6 +57,7 @@ On a free GitHub plan, Pages needs a public repository. The published page is pu
 | File | Role |
 | --- | --- |
 | `js/migrate.js` | Compares accounts, builds the plan, writes it |
+| `js/changes.js` | Wording and approval of each change |
 | `js/stremio.js`, `js/nuvio.js` | API clients |
 | `js/bitfield.js` | Stremio's watched-episode format |
 | `js/meta.js` | Title and episode list lookup |
