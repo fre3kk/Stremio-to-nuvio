@@ -1,0 +1,90 @@
+// Thin fetch wrapper: timeouts, retries and readable errors.
+
+export class HttpError extends Error {
+  constructor(message, { status = 0, body = null } = {}) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const isRetryable = (status) => status === 0 || status === 429 || status >= 500;
+
+/**
+ * Sends a request and returns the parsed JSON body (null when empty).
+ * Every request this app retries is a read or an upsert, so repeating one is harmless.
+ */
+export async function requestJson(url, { method = 'GET', headers = {}, body, timeout = 30000, retries = 2 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await send(url, { method, headers, body, timeout });
+    } catch (error) {
+      if (attempt >= retries || !isRetryable(error.status)) throw error;
+      await sleep(error.retryAfter ?? 800 * 2 ** attempt);
+    }
+  }
+}
+
+async function send(url, { method, headers, body, timeout }) {
+  const host = new URL(url).host;
+  let response;
+  let text;
+  try {
+    response = await fetch(url, {
+      method,
+      headers: body === undefined ? headers : { 'Content-Type': 'application/json', ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+    });
+    text = await response.text();
+  } catch (cause) {
+    const reason = cause.name === 'TimeoutError' ? 'took too long to respond' : 'could not be reached';
+    throw new HttpError(`${host} ${reason}`);
+  }
+
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (response.ok) throw new HttpError(`${host} sent an unreadable response`, { status: response.status });
+    }
+  }
+  if (!response.ok) {
+    const detail = data?.msg || data?.message || data?.error_description || data?.error;
+    const error = new HttpError(typeof detail === 'string' ? detail : `${host} answered with HTTP ${response.status}`, {
+      status: response.status,
+      body: data,
+    });
+    const seconds = Number(response.headers.get('Retry-After'));
+    if (seconds > 0) error.retryAfter = Math.min(seconds, 60) * 1000;
+    throw error;
+  }
+  return data;
+}
+
+/** Runs `worker` over `items` with at most `limit` in flight. */
+export async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
+}
+
+export function chunk(items, size) {
+  const chunks = [];
+  for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
+  return chunks;
+}
