@@ -70,7 +70,7 @@ export function formatPosition(milliseconds) {
   return hours ? `${hours}:${two(minutes)}:${two(total % 60)}` : `${minutes}:${two(total % 60)}`;
 }
 
-const formatDate = (time) => new Date(time).toLocaleDateString(undefined, { dateStyle: 'medium' });
+const formatDate = (time) => (time ? new Date(time).toLocaleDateString(undefined, { dateStyle: 'medium' }) : 'an unknown date');
 
 /** [[1, 1], [1, 2], [1, 3], [2, 5]] → "Season 1: episodes 1–3 · Season 2: episode 5" */
 export function formatEpisodes(episodes) {

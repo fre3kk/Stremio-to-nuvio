@@ -12,9 +12,9 @@ async function call(path, body) {
 
 export class StremioClient {
   /** `ownsSession` is false for linked logins, whose key may be shared with the user's browser session. */
-  constructor(authKey, email, ownsSession) {
+  constructor(authKey, user, ownsSession) {
     this.authKey = authKey;
-    this.email = email;
+    this.user = user;
     this.ownsSession = ownsSession;
   }
 
