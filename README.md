@@ -2,19 +2,20 @@
 
 **Use it at <https://fre3kk.github.io/watchferry/>**
 
-A static web page that copies your data between a [Stremio](https://www.stremio.com) account and a
-[Nuvio](https://nuvio.tv) account, in either direction or both ways at once. It can also copy from a
-[Trakt](https://trakt.tv) account to either of them. There is no server: your browser talks to the services directly.
+A static web page that copies your data between [Stremio](https://www.stremio.com), [Nuvio](https://nuvio.tv) and
+[Trakt](https://trakt.tv) accounts: from any of them to any other, or both ways at once. There is no server: your browser talks
+to the services directly.
 
-| | Stremio → Nuvio | Nuvio → Stremio | Trakt → Stremio or Nuvio |
+| | To Nuvio | To Stremio | To Trakt |
 | --- | --- | --- | --- |
-| Library | ✓ | ✓ | ✓ from the watchlist |
+| Library | ✓ | ✓ | ✓ into the watchlist, except titles you already started |
 | Watched movies and episodes | ✓ | ✓ | ✓ |
-| Continue watching | ✓ | ✓ latest episode per series (Stremio keeps only one) | ✓ position worked out from a percentage |
-| Addons | ✓ except those running inside the Stremio desktop app | ✓ if turned on and online | Trakt has none |
+| Continue watching | ✓ | ✓ latest episode per series (Stremio keeps only one) | – Trakt would date it today |
+| Addons | ✓ except those running inside the Stremio desktop app | ✓ if turned on and online | – |
+
+From Trakt, the library is your watchlist, and there are no addons.
 
 Not copied: Nuvio collections, catalog layout, app settings and plugins, and Trakt collections, personal lists and ratings.
-Nothing is ever written to Trakt.
 
 ## Steps
 
@@ -37,6 +38,12 @@ Nothing is ever written to Trakt.
 - **Dates of watched episodes are approximate** coming from Stremio, which stores one date per series.
 - **Some series can be skipped.** Stremio stores watched episodes as positions in an episode list. If no metadata addon returns
   a matching list, the series is reported rather than guessed.
+- **Copying to Trakt cannot be undone here.** Views are added to your Trakt history, and removing them has to be done on Trakt.
+  Trakt files a repeated view as another play, so WatchFerry skips what Trakt already has, never repeats a history request by
+  itself, and leaves history unticked when it can tell that Trakt's lists may be incomplete or out of date. To notice that after a
+  reload, your browser remembers when you last copied to Trakt, and nothing else.
+- **Trakt gets only dates that are known.** Stremio stores one per series, so earlier episodes are added without a date.
+- **Trakt's watchlist is for things you have not started.** Trakt removes a title from it once you watch any of it.
 - **Trakt data can differ slightly.** Trakt stores how far you got as a percentage, so resume points are approximate. It can
   number episodes differently from Stremio; episodes that Stremio's list does not have are reported. Titles without an IMDb ID
   cannot go to Stremio.
@@ -73,6 +80,8 @@ it Production access. If you host your own copy, create your own app and put its
 | File | Role |
 | --- | --- |
 | `js/migrate.js` | Compares accounts, builds the plan, writes it |
+| `js/trakt-plan.js` | The same for Trakt's side: its data as rows, and what it is missing |
+| `js/plan.js` | The shape of a plan and shared helpers |
 | `js/changes.js` | Wording and approval of each change |
 | `js/stremio.js`, `js/nuvio.js`, `js/trakt.js` | API clients |
 | `js/bitfield.js` | Stremio's watched-episode format |

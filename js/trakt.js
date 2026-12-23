@@ -1,13 +1,54 @@
-import { request, requestJson, sleep } from './http.js';
+import { chunk, request, requestJson, sleep } from './http.js';
 
 const API = 'https://api.trakt.tv';
 const AUTH = 'https://auth.trakt.tv/oauth';
 // Public by design: it is visible in every sign-in, and signing in with a code needs no client secret.
 const CLIENT_ID = 'uwrZKJhkyfXsg9vrBMN1Pe4raWkJdC3x7nVGxK-1NhQ';
 
-const ms = (date) => Date.parse(date ?? '') || 0;
+// Trakt documents no maximum. Small batches keep an interrupted one easy to check.
+const BATCH = 250;
+const HISTORY = '/sync/history';
+const WRITE_INTERVAL = 1100; // It accepts one write per second.
+
+// Trakt can answer with lists that are up to an hour old. The receipts below cover that, but reloading the page
+// or signing in again loses them, so the time of the last history write (and nothing else) is kept in the browser.
+const LAST_COPY = 'watchferry.trakt.lastCopy';
+const LISTS_SETTLE = 2 * 60 * 60 * 1000;
+
+function lastCopy() {
+  try {
+    return Number(globalThis.localStorage?.getItem(LAST_COPY)) || 0;
+  } catch {
+    return 0; // Storage can be turned off.
+  }
+}
+
+function rememberCopy() {
+  try {
+    globalThis.localStorage?.setItem(LAST_COPY, String(Date.now()));
+  } catch {
+    // Without storage there is no warning after a reload; the copy itself does not depend on it.
+  }
+}
+
+const REFUSALS = {
+  401: 'Your Trakt sign-in is no longer valid. Sign out of Trakt and sign in again.',
+  420: 'Your Trakt account has reached its limit',
+  423: 'Trakt has locked your account. Its support can help.',
+  426: 'Trakt only allows this for VIP accounts',
+};
 
 export class TraktClient {
+  /**
+   * What happened to the things written in this session, by the `key` of their rows. Trakt's lists can lag
+   * behind and it does not notice repeats, so this is what keeps a second copy from adding everything twice.
+   * `unclear` holds views whose request failed without telling whether Trakt processed them.
+   */
+  #receipts = { sent: new Set(), unknown: new Set(), unclear: new Set(), unconfirmed: 0 };
+  /** When history was last written before this sign-in, which the receipts know nothing about. */
+  #earlierCopy = lastCopy();
+  #nextWrite = 0;
+
   constructor(accessToken) {
     this.accessToken = accessToken;
     this.user = 'Trakt account';
@@ -47,21 +88,24 @@ export class TraktClient {
       if (signal.aborted) return null;
       if (!token?.access_token) throw new Error('Trakt did not return a session');
       const client = new TraktClient(token.access_token);
-      const settings = await client.#get('/users/settings');
-      client.user = settings.data?.user?.username ?? client.user;
+      const { data } = await client.#send('/users/settings');
+      client.user = data?.user?.username ?? client.user;
+      client.watchlistLimit = data?.limits?.watchlist?.item_count ?? null;
       return client;
     }
     throw new Error('The code expired. Start again to get a new one.');
   }
 
-  async #get(path) {
+  async #send(path, options) {
     try {
       return await request(`${API}${path}`, {
         headers: { Authorization: `Bearer ${this.accessToken}`, 'trakt-api-version': '2', 'trakt-api-key': CLIENT_ID },
         timeout: 60000,
+        cache: 'no-store', // Trakt lets browsers keep watched lists for a day.
+        ...options,
       });
     } catch (error) {
-      if (error.status === 401) throw new Error('Your Trakt sign-in is no longer valid. Sign out of Trakt and sign in again.');
+      if (REFUSALS[error.status]) error.message = REFUSALS[error.status];
       throw error;
     }
   }
@@ -70,7 +114,7 @@ export class TraktClient {
   async #all(path, extended) {
     const rows = [];
     for (let page = 1; ; page++) {
-      const { data, headers } = await this.#get(`${path}?page=${page}&limit=250${extended ? `&extended=${extended}` : ''}`);
+      const { data, headers } = await this.#send(`${path}?page=${page}&limit=250${extended ? `&extended=${extended}` : ''}`);
       const pages = headers.get('X-Pagination-Page-Count');
       if (!Array.isArray(data) || pages === null) throw new Error('Trakt sent an unexpected response');
       rows.push(...data);
@@ -84,9 +128,48 @@ export class TraktClient {
       this.#all('/sync/watched/movies'),
       this.#all('/sync/watched/shows', 'progress'),
       this.#all('/sync/playback', 'full'),
-      this.#get('/users/me/stats').then(({ data }) => data, () => null), // Only used to notice missing history.
+      this.#send('/users/me/stats').then(({ data }) => data, () => null), // Only used to notice missing history.
     ]);
-    return { watchlist, movies, shows, playback, stats };
+    return { watchlist, movies, shows, playback, stats, watchlistLimit: this.watchlistLimit, receipts: this.#receipts, copiedEarlier: Date.now() - this.#earlierCopy < LISTS_SETTLE };
+  }
+
+  /** Each row is `{ key, type, ids, season, episode, watched_at }`. */
+  addHistory(rows, onProgress) {
+    return this.#add(HISTORY, historyBody, rows, onProgress);
+  }
+
+  /** Each row is `{ key, type, ids }`. */
+  addToWatchlist(rows, onProgress) {
+    return this.#add('/sync/watchlist', watchlistBody, rows, onProgress);
+  }
+
+  async #add(path, toBody, rows, onProgress = () => {}) {
+    let done = 0;
+    for (const batch of chunk(rows, BATCH)) {
+      const { added, updated, existing, not_found: missing } = await this.#write(path, toBody(batch)).catch((error) => {
+        // Without a clear refusal there is no telling whether Trakt still processed it.
+        const refusedOutright = error.status >= 400 && error.status < 500;
+        if (path === HISTORY && !refusedOutright) for (const row of batch) this.#receipts.unclear.add(row.key);
+        throw error;
+      });
+      const refused = findRefused(batch, missing);
+      for (const row of batch) this.#receipts[refused.has(row) ? 'unknown' : 'sent'].add(row.key);
+      const confirmed = [added, updated, existing].reduce((sum, counts) => sum + (counts?.movies ?? 0) + (counts?.shows ?? 0) + (counts?.episodes ?? 0), 0);
+      this.#receipts.unconfirmed += Math.max(0, batch.length - refused.size - confirmed);
+      onProgress((done += batch.length), rows.length);
+    }
+  }
+
+  async #write(path, body) {
+    const repeatable = path !== HISTORY;
+    await sleep(Math.max(0, this.#nextWrite - Date.now()));
+    if (!repeatable) rememberCopy();
+    try {
+      const { data } = await this.#send(path, { method: 'POST', body, retries: 5, repeatable, timeout: 120000 });
+      return data ?? {};
+    } finally {
+      this.#nextWrite = Date.now() + WRITE_INTERVAL;
+    }
   }
 
   async logout() {
@@ -94,99 +177,45 @@ export class TraktClient {
   }
 }
 
-/** Identifies a title across services. TMDB numbers movies and shows separately, so the type is part of it. */
-export const titleKey = (type, id) => `${/^(movie|film)$/i.test(type) ? 'movie' : 'series'}|${id}`;
+// ------------------------------------------------------------------ Request and response shapes
 
-/**
- * Turns a Trakt account into the rows Nuvio uses, so both can be copied the same way.
- *
- * `known` holds the `titleKey` of every title on the account to copy to. Trakt knows several ids per title:
- * one that is already in use there wins, so that a title is not added twice under different ids.
- */
-export function traktRows({ watchlist, movies, shows, playback, stats }, known = new Set(), { imdbOnly = false } = {}) {
-  const library = [];
-  const skipped = [];
-  const skip = (category, name, reason) => skipped.push({ category, name, reason });
-  // Two Trakt entries can share an id. Keyed by title and episode, the most recent one stays.
-  const watched = new Map();
-  const resumePoints = new Map();
-  const keepLatest = (map, row, time) => {
-    const key = `${row.content_id}|${row.season}|${row.episode}`;
-    if (!(map.get(key)?.time > time)) map.set(key, { time, row });
-  };
-
-  /** The id to file a title under, or null after reporting that there is none. */
-  const idFor = (category, type, { title, ids }) => {
-    const tmdb = ids?.tmdb && `tmdb:${ids.tmdb}`;
-    const used = [ids?.imdb, tmdb, ids?.tvdb && `tvdb:${ids.tvdb}`].find((id) => id && known.has(titleKey(type, id)));
-    const id = used ?? (ids?.imdb || (!imdbOnly && tmdb) || null);
-    if (!id) skip(category, title, `Trakt has no ${imdbOnly ? 'IMDb' : 'IMDb or TMDB'} ID for it`);
-    return id;
-  };
-
-  for (const { type: listed, listed_at: listedAt, movie, show } of watchlist) {
-    if (listed !== 'movie' && listed !== 'show') continue; // Single seasons and episodes can be listed too.
-    const media = movie ?? show;
-    const type = movie ? 'movie' : 'series';
-    const id = idFor('library', type, media);
-    if (!id) continue;
-    library.push({ content_id: id, content_type: type, name: media.title, release_info: media.year ? String(media.year) : null, added_at: ms(listedAt) });
-  }
-
-  for (const { movie, last_watched_at: time } of movies) {
-    const id = idFor('watched', 'movie', movie);
-    if (id) keepLatest(watched, { content_id: id, content_type: 'movie', title: movie.title, season: null, episode: null, watched_at: ms(time) }, ms(time));
-  }
-
-  let episodeCount = 0;
-  for (const { show, seasons = [], last_watched_at: latest } of shows) {
-    const episodes = seasons.flatMap((season) => season.episodes.map((episode) => ({ ...episode, season: season.number })));
-    episodeCount += episodes.length;
-    const id = episodes.length ? idFor('watched', 'series', show) : null;
-    if (!id) continue;
-    for (const { season, number, last_watched_at: date } of episodes) {
-      const time = ms(date) || ms(latest);
-      keepLatest(watched, { content_id: id, content_type: 'series', title: show.title, season, episode: number, watched_at: time }, time);
-    }
-  }
-
-  // Trakt shortens some lists without saying so, for example for visitors who are not signed in.
-  const missing = (count, read, noun) =>
-    count > read && skip('watched', 'Trakt history', `Trakt counts ${count.toLocaleString()} watched ${noun} but only sent ${read.toLocaleString()}`);
-  missing(stats?.movies?.watched, movies.length, 'movies');
-  missing(stats?.episodes?.watched, episodeCount, 'episodes');
-
-  for (const { movie, show, episode, progress, paused_at: pausedAt } of playback) {
-    const media = movie ?? show;
-    const type = movie ? 'movie' : 'series';
-    const id = media && idFor('progress', type, media);
-    if (!id) continue;
-    // Trakt stores a percentage. Both other services need a position, which takes the length.
-    const minutes = (movie ?? episode)?.runtime;
-    if (!minutes) {
-      skip('progress', media.title, 'Trakt does not know how long it is');
+function historyBody(rows) {
+  const movies = [];
+  const shows = new Map();
+  for (const { type, ids, season, episode, watched_at: watchedAt } of rows) {
+    if (type === 'movie') {
+      movies.push({ ids, watched_at: watchedAt });
       continue;
     }
-    // Only IMDb ids have a standard way to name an episode's video.
-    if (!movie && !id.startsWith('tt')) {
-      skip('progress', media.title, 'the episode being watched could not be identified');
-      continue;
-    }
-    const duration = minutes * 60000;
-    const row = {
-      content_id: id,
-      content_type: type,
-      title: media.title,
-      video_id: movie ? id : `${id}:${episode.season}:${episode.number}`,
-      season: movie ? null : episode.season,
-      episode: movie ? null : episode.number,
-      position: Math.round((duration * progress) / 100),
-      duration,
-      last_watched: ms(pausedAt),
-    };
-    keepLatest(resumePoints, row, row.last_watched);
+    // A show without episodes would mark every one of them as watched.
+    if (!Number.isInteger(season) || !Number.isInteger(episode)) throw new Error('A view of a show needs an episode');
+    const key = JSON.stringify(ids);
+    if (!shows.has(key)) shows.set(key, { ids, seasons: [] });
+    const { seasons } = shows.get(key);
+    let entry = seasons.find(({ number }) => number === season);
+    if (!entry) seasons.push((entry = { number: season, episodes: [] }));
+    entry.episodes.push({ number: episode, watched_at: watchedAt });
   }
+  return { movies, shows: [...shows.values()] };
+}
 
-  const rowsOf = (map) => [...map.values()].map(({ row }) => row);
-  return { library, watched: rowsOf(watched), progress: rowsOf(resumePoints), addons: [], skipped };
+function watchlistBody(rows) {
+  const idsOf = (type) => rows.filter((row) => row.type === type).map(({ ids }) => ({ ids }));
+  return { movies: idsOf('movie'), shows: idsOf('series') };
+}
+
+/** The rows that Trakt answered it does not know, whether as a title, a season or an episode. */
+function findRefused(rows, missing) {
+  const refused = new Set();
+  const named = (type, { ids }) =>
+    rows.filter((row) => row.type === type && Object.entries(row.ids).some(([source, id]) => String(ids?.[source]) === String(id)));
+  for (const movie of missing?.movies ?? []) named('movie', movie).forEach((row) => refused.add(row));
+  for (const show of [missing?.shows, missing?.seasons, missing?.episodes].flatMap((list) => list ?? [])) {
+    for (const row of named('series', show)) {
+      const season = show.seasons?.find(({ number }) => number === row.season);
+      const isNamed = season && (!season.episodes?.length || season.episodes.some(({ number }) => number === row.episode));
+      if (!show.seasons?.length || isNamed) refused.add(row);
+    }
+  }
+  return refused;
 }

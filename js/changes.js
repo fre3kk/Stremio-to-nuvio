@@ -9,7 +9,7 @@ export const countOf = (plan, category) => plan[category].reduce((sum, entry) =>
 
 // ------------------------------------------------------------------ Approval
 
-const keyOf = (category, entry) => `${category}|${entry.id}`;
+const keyOf = (category, entry) => `${category}|${entry.type}|${entry.id}`;
 const fingerprint = (entry) => JSON.stringify(entry.detail);
 
 /** The reviewed changes, each remembered with exactly what was shown for it. */
@@ -103,11 +103,16 @@ function formatPoint({ season, episode, position, duration }) {
 export function describeChange(category, { detail }) {
   switch (category) {
     case 'library':
+      if (detail.watchlist) return ['Added to your Trakt watchlist'];
       return [detail.returns ? 'Comes back to the library, from which you had removed it' : 'Added to the library'];
     case 'watched': {
-      const lines = detail.episodes
-        ? [formatEpisodes(detail.episodes), `Last watched ${formatDate(detail.time)}`]
-        : [`Marked as watched on ${formatDate(detail.time)}`];
+      const { episodes, undated } = detail;
+      const lines = [];
+      if (episodes) lines.push(formatEpisodes(episodes));
+      if (undated && !detail.time) lines.push('Marked as watched without a date, as it is not known');
+      else if (episodes) lines.push(`Last watched ${formatDate(detail.time)}${undated ? ` · ${undated} without a known date` : ''}`);
+      else lines.push(`Marked as watched on ${formatDate(detail.time)}`);
+      if (detail.unlists) lines.push('Trakt then takes it off your watchlist');
       if (detail.clears) lines.push(`Clears the older resume point, ${formatPoint(detail.clears)}`);
       return lines;
     }

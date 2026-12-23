@@ -3,27 +3,26 @@ import { discoverServer, NuvioClient, OFFICIAL_SERVER } from './nuvio.js';
 import { TraktClient } from './trakt.js';
 import { MetaResolver } from './meta.js';
 import { Approval, CATEGORIES, countOf, describeChange, typeLabel } from './changes.js';
-import { applyToNuvio, applyToStremio, fetchManifest, planCopy } from './migrate.js';
+import { applyToNuvio, applyToStremio, applyToTrakt, fetchManifest, planCopy } from './migrate.js';
 import { mapLimit } from './http.js';
 
 /**
  * `startLink` returns the code to approve, with a `wait(signal)` that resolves once that happened.
- * A service without `login` signs in with a code only, and one that is not `writable` can only be copied from.
+ * A service without `login` signs in with a code only.
  */
 const SERVICES = {
   stremio: {
     name: 'Stremio',
-    writable: true,
     login: (email, password) => StremioClient.login(email, password),
     async startLink() {
       const link = await StremioClient.startLink();
       return { ...link, wait: (signal) => StremioClient.waitForLink(link.code, signal) };
     },
     pull: (account) => account.pull(),
+    apply: (plan, account, before, report) => applyToStremio(plan, account, before.items, report),
   },
   nuvio: {
     name: 'Nuvio',
-    writable: true,
     login: async (email, password, server) => NuvioClient.login(await discoverServer(server), email, password),
     async startLink(address) {
       const server = await discoverServer(address);
@@ -31,16 +30,17 @@ const SERVICES = {
       return { ...link, wait: (signal) => NuvioClient.waitForLink(server, link, signal) };
     },
     pull: (account) => account.pull(state.profile),
+    apply: (plan, account, before, report) => applyToNuvio(plan, account, state.profile, report),
   },
   trakt: {
     name: 'Trakt',
-    writable: false,
-    note: 'WatchFerry only reads from Trakt and never changes anything there. Trakt support is in testing, so for now only people invited to the test can sign in.',
+    note: 'Trakt support is in testing, so for now only people invited to the test can sign in.',
     async startLink() {
       const link = await TraktClient.startLink();
       return { ...link, wait: (signal) => TraktClient.waitForLink(link, signal) };
     },
     pull: (account) => account.pull(),
+    apply: (plan, account, before, report) => applyToTrakt(plan, account, report),
   },
 };
 
@@ -51,7 +51,7 @@ const LABELS = {
   addons: ['Addons', 'Including the configuration in their address'],
 };
 
-// Sessions live in this object only. Nothing is written to browser storage.
+// Sessions live in this object only. Browser storage holds nothing but the time of the last copy to Trakt (see trakt.js).
 const state = {
   from: 'stremio',
   to: 'nuvio',
@@ -71,12 +71,15 @@ function newAccount() {
 }
 
 const nameOf = (service) => SERVICES[service].name;
-const canWriteBoth = () => SERVICES[state.from].writable && SERVICES[state.to].writable;
 const targets = () => (state.twoWay ? [state.from, state.to] : [state.to]);
 const sourceFor = (target) => (target === state.to ? state.from : state.to);
 const targetNames = () => targets().map(nameOf).join(' and ');
-/** Trakt has no addons, so there is nothing to say about them. */
-const shownCategories = () => CATEGORIES.filter((category) => category !== 'addons' || state.from !== 'trakt');
+/** Trakt has no addons and takes no resume points, so there is nothing to say about them. */
+const shownCategories = (target) =>
+  CATEGORIES.filter((category) => {
+    if (category === 'addons') return ![state.from, state.to].includes('trakt');
+    return category !== 'progress' || target !== 'trakt';
+  });
 const client = (service) => state.accounts[service].client;
 const number = (value) => value.toLocaleString();
 const messageOf = (error) => error?.message || 'Something went wrong';
@@ -108,7 +111,7 @@ function renderDirection() {
   const side = (key, legend) =>
     h('fieldset', { className: 'side' },
       h('legend', {}, legend),
-      Object.entries(SERVICES).filter(([, { writable }]) => key === 'from' || writable).map(([service, { name }]) =>
+      Object.entries(SERVICES).map(([service, { name }]) =>
         h('label', {},
           h('input', { id: `${key}-${service}`, type: 'radio', name: key, checked: state[key] === service, onchange: () => setSide(key, service) }),
           h('span', {}, name),
@@ -119,23 +122,18 @@ function renderDirection() {
       side('from', 'Copy from'),
       side('to', 'Copy to'),
       h('label', { className: 'check' },
-        h('input', { id: 'two-way', type: 'checkbox', checked: state.twoWay, disabled: !canWriteBoth(), onchange: (event) => setTwoWay(event.target.checked) }),
-        h('span', {}, 'Copy both ways', !canWriteBoth() && h('span', { className: 'hint' }, `${nameOf(state.from)} can only be copied from`)),
+        h('input', { id: 'two-way', type: 'checkbox', checked: state.twoWay, onchange: (event) => setTwoWay(event.target.checked) }),
+        h('span', {}, 'Copy both ways'),
       ),
     ),
   );
 }
 
-/** Picking the service that is on the other side swaps the two, unless the old one cannot be written to. */
+/** Picking the service that is on the other side swaps the two. */
 function setSide(side, service) {
   const other = side === 'from' ? 'to' : 'from';
-  const previous = state[side];
+  if (state[other] === service) state[other] = state[side];
   state[side] = service;
-  if (state[other] === service) {
-    const swaps = other === 'from' || SERVICES[previous].writable;
-    state[other] = swaps ? previous : Object.keys(SERVICES).find((key) => SERVICES[key].writable && key !== service);
-  }
-  if (!canWriteBoth()) state.twoWay = false;
   directionChanged(`${side}-${service}`);
 }
 
@@ -368,7 +366,8 @@ function planView() {
 function targetPlan(target, plan) {
   return h('section', { className: `panel plan ${target}` },
     h('h2', {}, !hasChanges(plan) ? `${nameOf(target)} already has everything` : `What ${nameOf(target)} is missing`),
-    h('ul', { className: 'rows' }, shownCategories().map((category) => categoryRow(target, plan, category))),
+    h('ul', { className: 'rows' }, shownCategories(target).map((category) => categoryRow(target, plan, category))),
+    target === 'trakt' && hasChanges(plan) && traktNotes(plan),
     skippedView(plan),
   );
 }
@@ -376,7 +375,7 @@ function targetPlan(target, plan) {
 function categoryRow(target, plan, category) {
   const total = countOf(plan, category);
   const [name, description] = LABELS[category];
-  const hint = category === 'library' && state.from === 'trakt' ? 'From your Trakt watchlist' : description;
+  const hint = category === 'library' ? libraryHint(target, plan) ?? description : description;
   const approval = state.review.approvals[target];
   const approved = approval.count(plan, category);
   const id = `${target}-${category}`;
@@ -393,6 +392,23 @@ function categoryRow(target, plan, category) {
     ),
   );
 }
+
+function libraryHint(target, plan) {
+  if (sourceFor(target) === 'trakt') return 'From your Trakt watchlist';
+  if (target !== 'trakt') return null;
+  return `To your Trakt watchlist${plan.started ? `, without ${number(plan.started)} you already started or finished` : ''}`;
+}
+
+/** What is different about copying to Trakt. */
+function traktNotes(plan) {
+  return [
+    cautionView(plan),
+    h('p', { className: 'muted' }, 'Watched items are added to your Trakt history. WatchFerry cannot undo that; you can remove them on Trakt. Resume points are not copied, because Trakt would date them all today.'),
+  ];
+}
+
+const cautionView = ({ caution }) =>
+  caution && h('p', { className: 'error' }, caution, ' Trakt files a repeated view as another play, so watched history starts unticked.');
 
 function skippedView({ skipped }) {
   if (!skipped.length) return null;
@@ -431,6 +447,7 @@ function detailedView() {
     const own = groups.filter((group) => group.target === target);
     return h('section', { className: `panel changes ${target}` },
       h('h3', {}, `Changes to ${nameOf(target)}`),
+      cautionView(plans[target]),
       own.length ? own.map((group) => group.element) : h('p', { className: 'muted' }, 'None: it already has everything.'),
       skippedView(plans[target]),
     );
@@ -458,7 +475,7 @@ function detailedView() {
       errorBox(state.error),
       h('label', { className: 'check' },
         h('input', { type: 'checkbox', checked: state.backup, onchange: (event) => (state.backup = event.target.checked) }),
-        h('span', {}, 'Download a backup first', h('span', { className: 'hint' }, `Your current ${targetNames()} data as JSON, including private addon addresses`)),
+        h('span', {}, 'Download a backup first', h('span', { className: 'hint' }, `Your current ${targetNames()} data as JSON${targets().some((target) => target !== 'trakt') ? ', including private addon addresses' : ''}`)),
       ),
       h('div', { className: 'actions' }, confirm, button('Back', () => showDetails(false))),
     ),
@@ -567,8 +584,9 @@ async function buildPlans(accounts, resolver) {
 
 /** Metadata addons known to either account help to resolve episode lists. */
 async function findAddons({ stremio, nuvio }) {
-  // Stremio's own addons cover everything it holds, so copying only from there needs no others.
-  const rows = nuvio && !(state.from === 'stremio' && !state.twoWay) ? nuvio.addons : [];
+  // Stremio's own addons cover everything it holds, and Trakt needs no more than Nuvio knows.
+  const needed = targets().some((target) => target === 'stremio' || (target === 'nuvio' && sourceFor(target) === 'trakt'));
+  const rows = nuvio && needed ? nuvio.addons : [];
   const found = await mapLimit(rows, 6, async ({ url }) => ({ transportUrl: url, manifest: await fetchManifest(url) }));
   return [...(stremio?.addons ?? []), ...found.filter((addon) => addon.manifest)];
 }
@@ -614,6 +632,7 @@ function compare() {
     const resolver = new MetaResolver(await findAddons(accounts));
     const plans = await buildPlans(accounts, resolver);
     const approvals = Object.fromEntries(targets().map((target) => [target, new Approval(plans[target])]));
+    for (const target of targets()) if (plans[target].caution) approvals[target].set('watched', plans[target].watched, false);
     state.review = { resolver, plans, approvals, detailed: false };
   });
 }
@@ -639,8 +658,7 @@ function copy() {
       setJob(`Copying to ${nameOf(target)}`, 0, 0, true);
       const report = (label, done, total) => setJob(`Copying to ${nameOf(target)}: ${label.toLowerCase()}`, done, total);
       try {
-        if (target === 'nuvio') await applyToNuvio(plans.nuvio, client('nuvio'), state.profile, report);
-        else await applyToStremio(plans.stremio, client('stremio'), accounts.stremio.items, report);
+        await SERVICES[target].apply(plans[target], client(target), accounts[target], report);
       } catch (error) {
         const before = finished.length ? `${finished.join(' and ')} was updated, but copying` : 'Copying';
         throw new Error(`${before} to ${nameOf(target)} stopped partway: ${messageOf(error)}. Compare again to see what is left.`);
@@ -655,7 +673,8 @@ function copy() {
         const written = new Approval(plans[target]);
         return [target, CATEGORIES.reduce((sum, category) => sum + written.count(after[target], category), 0)];
       }));
-      state.result = { left, plans, changed };
+      // The new comparison also knows what the service turned down.
+      state.result = { left, plans: after, changed };
     } catch (error) {
       throw new Error(`Everything was sent, but the result could not be checked: ${messageOf(error)}. Compare again to verify.`);
     }
@@ -668,7 +687,7 @@ function downloadBackup(accounts) {
   const now = new Date().toISOString();
   const backup = { savedAt: now };
   for (const target of targets()) backup[target] = target === 'nuvio' ? { profile: state.profile, ...accounts.nuvio } : accounts[target];
-  const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
+  const url = URL.createObjectURL(new Blob([JSON.stringify(backup, (key, value) => (key === 'receipts' ? undefined : value), 2)], { type: 'application/json' }));
   h('a', { href: url, download: `watchferry-${targets().join('-and-')}-backup-${now.slice(0, 10)}.json` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
