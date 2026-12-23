@@ -27,7 +27,7 @@ const publicRpc = (server, name, params) =>
 export class NuvioClient {
   constructor(server, session) {
     this.server = server;
-    this.clientId = `stremio-to-nuvio-${crypto.randomUUID()}`;
+    this.clientId = `watchferry-${crypto.randomUUID()}`;
     this.#adopt(session);
   }
 
@@ -52,7 +52,7 @@ export class NuvioClient {
     const rows = await publicRpc(server, 'start_device_login_session', {
       p_device_nonce: nonce,
       p_redirect_base_url: server.linkUrl,
-      p_device_name: 'Stremio to Nuvio (web)',
+      p_device_name: 'WatchFerry (web)',
       p_device_type: 'mobile',
     });
     const row = rows?.[0];

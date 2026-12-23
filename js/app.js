@@ -602,7 +602,7 @@ function downloadBackup(accounts) {
   const backup = { savedAt: now };
   for (const target of targets()) backup[target] = target === 'nuvio' ? { profile: state.profile, ...accounts.nuvio } : accounts.stremio;
   const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
-  h('a', { href: url, download: `${targets().join('-and-')}-backup-${now.slice(0, 10)}.json` }).click();
+  h('a', { href: url, download: `watchferry-${targets().join('-and-')}-backup-${now.slice(0, 10)}.json` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
