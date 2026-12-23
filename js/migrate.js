@@ -6,6 +6,7 @@ import { decodeWatched, encodeWatched, episodeOf, isEmptyWatched, parseWatched, 
 import { isLocalAddon, normalizeAddonUrl } from './addon-url.js';
 import { iso, ms, newPlan, plural, titleKey } from './plan.js';
 import { traktPlanner, traktRows } from './trakt-plan.js';
+import { noteMatches, plexRows } from './plex-plan.js';
 
 const META_CONCURRENCY = 6;
 const FINISHED_FRACTION = 0.9;
@@ -48,7 +49,15 @@ async function watchedAnchor(serialized) {
 export async function planCopy(from, to, accounts, resolver, onProgress = () => {}) {
   const target = accounts[to];
   let source = accounts[from];
-  if (from === 'trakt') source = traktRows(source, knownTitles(to, target), { imdbOnly: to === 'stremio' });
+  const options = { imdbOnly: to === 'stremio' };
+  if (from === 'trakt') source = traktRows(source, knownTitles(to, target), options);
+  if (from === 'plex') source = await plexRows(source, knownTitles(to, target), options, resolver, onProgress);
+  const plan = await planFor(from, to, source, target, resolver, onProgress);
+  if (source.matches) noteMatches(plan, source.matches);
+  return plan;
+}
+
+async function planFor(from, to, source, target, resolver, onProgress) {
   if (to === 'stremio') return planToStremio(source, target, resolver, onProgress);
 
   const planner = to === 'trakt' ? traktPlanner(target) : nuvioPlanner(target);
@@ -58,6 +67,7 @@ export async function planCopy(from, to, accounts, resolver, onProgress = () => 
 }
 
 function knownTitles(service, account) {
+  if (service === 'trakt') return new Set(); // Its planner recognises a title by any of its ids.
   if (service === 'stremio') return new Set(account.items.map((item) => titleKey(item.type, item._id)));
   return new Set([...account.library, ...account.watched, ...account.progress].map((row) => titleKey(row.content_type, row.content_id)));
 }

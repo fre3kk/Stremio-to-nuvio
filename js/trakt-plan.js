@@ -1,10 +1,6 @@
 // Reads a Trakt account as rows to copy from, and works out what it is missing.
 
-import { iso, ms, newPlan, plural, titleKey } from './plan.js';
-
-/** The ids Trakt has for a title, written the way Stremio and Nuvio do, best known first. */
-const idNames = ({ imdb, tmdb, tvdb, trakt } = {}) =>
-  [imdb, tmdb && `tmdb:${tmdb}`, tvdb && `tvdb:${tvdb}`, trakt && `trakt:${trakt}`].filter(Boolean);
+import { idNames, iso, ms, newPlan, plural, rowCollector, titleKey } from './plan.js';
 
 const episodesOf = (seasons = []) =>
   seasons.flatMap((season) => season.episodes.map((episode) => ({ ...episode, season: season.number })));
@@ -22,45 +18,21 @@ function historyGaps({ movies, shows, stats }) {
 // ---------------------------------------------------------------------------------------------------
 // From Trakt
 
-/**
- * Turns a Trakt account into the rows Nuvio uses, so both can be copied the same way.
- *
- * `known` holds the `titleKey` of every title on the account to copy to. Trakt knows several ids per title:
- * one that is already in use there wins, so that a title is not added twice under different ids.
- */
-export function traktRows({ watchlist, movies, shows, playback, stats }, known = new Set(), { imdbOnly = false } = {}) {
-  const library = [];
-  const skipped = [];
-  const skip = (category, name, reason) => skipped.push({ category, name, reason });
-  // Two Trakt entries can share an id. Keyed by title and episode, the most recent one stays.
-  const watched = new Map();
-  const resumePoints = new Map();
-  const keepLatest = (map, row, time) => {
-    const key = `${row.content_id}|${row.season}|${row.episode}`;
-    if (!(map.get(key)?.time > time)) map.set(key, { time, row });
-  };
-
-  /** The id to file a title under, or null after reporting that there is none. */
-  const idFor = (category, type, { title, ids }) => {
-    const names = idNames(ids);
-    const usable = names.find((id) => id.startsWith('tt') || (!imdbOnly && id.startsWith('tmdb:')));
-    const id = names.find((name) => known.has(titleKey(type, name))) ?? usable;
-    if (!id) skip(category, title, `Trakt has no ${imdbOnly ? 'IMDb' : 'IMDb or TMDB'} ID for it`);
-    return id;
-  };
+/** Turns a Trakt account into the rows Nuvio uses. See `rowCollector` for `known` and `options`. */
+export function traktRows({ watchlist, movies, shows, playback, stats }, known = new Set(), options = {}) {
+  const { skip, idFor, addLibrary, addWatched, addProgress, rows } = rowCollector('Trakt', known, options);
 
   for (const { type: listed, listed_at: listedAt, movie, show } of watchlist) {
     if (listed !== 'movie' && listed !== 'show') continue; // Single seasons and episodes can be listed too.
     const media = movie ?? show;
     const type = movie ? 'movie' : 'series';
     const id = idFor('library', type, media);
-    if (!id) continue;
-    library.push({ content_id: id, content_type: type, name: media.title, release_info: media.year ? String(media.year) : null, added_at: ms(listedAt) });
+    if (id) addLibrary(id, type, media, ms(listedAt));
   }
 
   for (const { movie, last_watched_at: time } of movies) {
     const id = idFor('watched', 'movie', movie);
-    if (id) keepLatest(watched, { content_id: id, content_type: 'movie', title: movie.title, season: null, episode: null, watched_at: ms(time) }, ms(time));
+    if (id) addWatched(id, 'movie', movie.title, { time: ms(time) });
   }
 
   for (const { show, seasons, last_watched_at: latest } of shows) {
@@ -68,8 +40,7 @@ export function traktRows({ watchlist, movies, shows, playback, stats }, known =
     const id = episodes.length ? idFor('watched', 'series', show) : null;
     if (!id) continue;
     for (const { season, number, last_watched_at: date } of episodes) {
-      const time = ms(date) || ms(latest);
-      keepLatest(watched, { content_id: id, content_type: 'series', title: show.title, season, episode: number, watched_at: time }, time);
+      addWatched(id, 'series', show.title, { season, episode: number, time: ms(date) || ms(latest) });
     }
   }
 
@@ -86,28 +57,12 @@ export function traktRows({ watchlist, movies, shows, playback, stats }, known =
       skip('progress', media.title, 'Trakt does not know how long it is');
       continue;
     }
-    // Only IMDb ids have a standard way to name an episode's video.
-    if (!movie && !id.startsWith('tt')) {
-      skip('progress', media.title, 'the episode being watched could not be identified');
-      continue;
-    }
     const duration = minutes * 60000;
-    const row = {
-      content_id: id,
-      content_type: type,
-      title: media.title,
-      video_id: movie ? id : `${id}:${episode.season}:${episode.number}`,
-      season: movie ? null : episode.season,
-      episode: movie ? null : episode.number,
-      position: Math.round((duration * progress) / 100),
-      duration,
-      last_watched: ms(pausedAt),
-    };
-    keepLatest(resumePoints, row, row.last_watched);
+    const point = { position: Math.round((duration * progress) / 100), duration, time: ms(pausedAt) };
+    addProgress(id, type, media.title, movie ? point : { season: episode.season, episode: episode.number, ...point });
   }
 
-  const rowsOf = (map) => [...map.values()].map(({ row }) => row);
-  return { library, watched: rowsOf(watched), progress: rowsOf(resumePoints), addons: [], skipped };
+  return rows();
 }
 
 // ---------------------------------------------------------------------------------------------------

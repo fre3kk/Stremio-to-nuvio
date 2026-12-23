@@ -3,8 +3,8 @@
 **Use it at <https://fre3kk.github.io/watchferry/>**
 
 A static web page that copies your data between [Stremio](https://www.stremio.com), [Nuvio](https://nuvio.tv) and
-[Trakt](https://trakt.tv) accounts: from any of them to any other, or both ways at once. There is no server: your browser talks
-to the services directly.
+[Trakt](https://trakt.tv) accounts: from any of them to any other, or both ways at once. It can also copy from a
+[Plex](https://www.plex.tv) account and server to any of them. There is no server of its own: your browser talks to the services directly.
 
 | | To Nuvio | To Stremio | To Trakt |
 | --- | --- | --- | --- |
@@ -13,14 +13,15 @@ to the services directly.
 | Continue watching | ✓ | ✓ latest episode per series (Stremio keeps only one) | – Trakt would date it today |
 | Addons | ✓ except those running inside the Stremio desktop app | ✓ if turned on and online | – |
 
-From Trakt, the library is your watchlist, and there are no addons.
+From Trakt and Plex, the library is your watchlist, and there are no addons. Nothing is ever written to Plex, because it would date
+everything as watched today.
 
 Not copied: Nuvio collections, catalog layout, app settings and plugins, and Trakt collections, personal lists and ratings.
 
 ## Steps
 
 1. Pick what to copy from and to, or tick **Copy both ways**.
-2. Sign in to both accounts, with a code you approve on the service's own site or, except for Trakt, with email and password.
+2. Sign in to both accounts, with a code you approve on the service's own site or, except for Trakt and Plex, with email and password.
    Pick the Nuvio profile, then **Compare accounts**. Nothing is written yet.
 3. **Review the changes.** Every title is listed with what happens to it: which episodes get marked, where a resume point moves
    from and to, which addon is added. Search the list and untick anything you do not want.
@@ -53,6 +54,12 @@ Not copied: Nuvio collections, catalog layout, app settings and plugins, and Tra
   cannot go to Stremio.
 - **Nuvio may show Trakt instead of what you copied.** With Trakt connected inside the Nuvio app, Nuvio reads library and progress
   from Trakt by default. Set *Library Source* to Nuvio Library and *Watch Progress* to Nuvio Sync to see its own data.
+- **Plex history comes from your Plex server**, so your browser has to reach it. It may ask to contact devices on your local network.
+  Pick *Watchlist only* if you have no server. Only your own plays are read, not those of others on your server.
+- **Titles you deleted from Plex are found by name.** Plex keeps only the name and dates of those, so WatchFerry looks them up on
+  Cinemeta, which therefore sees these names, and shows each match in the review. Rough matches start unticked, and titles without a
+  clear match are listed as not copied.
+- **Plex does not say when you listed a title**, so titles from its watchlist count as added on the day you copy them.
 - **Sign out of Trakt when you are done.** That withdraws WatchFerry's access. Closing the tab only forgets the sign-in.
 - **The backup file is for reference.** There is no restore button, and it contains addon addresses, which often include
   private keys.
@@ -85,9 +92,10 @@ it Production access. If you host your own copy, create your own app and put its
 | --- | --- |
 | `js/migrate.js` | Compares accounts, builds the plan, writes it |
 | `js/trakt-plan.js` | The same for Trakt's side: its data as rows, and what it is missing |
+| `js/plex-plan.js` | Plex's data as rows, and finding deleted titles by name |
 | `js/plan.js` | The shape of a plan and shared helpers |
 | `js/changes.js` | Wording and approval of each change |
-| `js/stremio.js`, `js/nuvio.js`, `js/trakt.js` | API clients |
+| `js/stremio.js`, `js/nuvio.js`, `js/trakt.js`, `js/plex.js` | API clients |
 | `js/session.js` | Saves sign-ins and choices in the browser, and renews sign-ins that expire |
 | `js/bitfield.js` | Stremio's watched-episode format |
 | `js/meta.js` | Title and episode list lookup |
@@ -98,4 +106,6 @@ it Production access. If you host your own copy, create your own app and put its
 Neither service documents these APIs for third parties, so they can change without notice. Trakt's API is
 [documented](https://developer.trakt.tv).
 
-Unofficial and not affiliated with Stremio or Nuvio. WatchFerry uses Trakt but is not endorsed or certified by Trakt.
+Plex documents its [server and sign-in](https://developer.plex.tv/pms/), but not the watchlist.
+
+Unofficial and not affiliated with Stremio, Nuvio or Plex. WatchFerry uses Trakt but is not endorsed or certified by Trakt.
