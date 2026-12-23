@@ -1,10 +1,13 @@
 import { chunk, requestJson, sleep } from './http.js';
+import { SignInExpired } from './session.js';
 
 const API = 'https://api.strem.io/api';
 const LINK = 'https://link.stremio.com/api/v2';
+const NO_SESSION = 1;
 
 async function call(path, body) {
   const data = await requestJson(`${API}/${path}`, { method: 'POST', body, timeout: 60000 });
+  if (data?.error?.code === NO_SESSION) throw new SignInExpired('Stremio');
   if (data?.error) throw new Error(`Stremio: ${data.error.message ?? 'request failed'}`);
   if (data?.result === undefined || data.result === null) throw new Error('Stremio sent an unexpected response');
   return data.result;
@@ -16,6 +19,20 @@ export class StremioClient {
     this.authKey = authKey;
     this.user = user;
     this.ownsSession = ownsSession;
+  }
+
+  static restore({ authKey, user, ownsSession }) {
+    return new StremioClient(authKey, user, ownsSession);
+  }
+
+  /** What `restore` needs to continue this sign-in. */
+  get session() {
+    return { authKey: this.authKey, user: this.user, ownsSession: this.ownsSession };
+  }
+
+  /** Throws `SignInExpired` if Stremio no longer accepts this sign-in. */
+  async verify() {
+    await call('getUser', { type: 'GetUser', authKey: this.authKey });
   }
 
   static async login(email, password) {

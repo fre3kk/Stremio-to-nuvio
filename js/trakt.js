@@ -1,4 +1,5 @@
 import { chunk, request, requestJson, sleep } from './http.js';
+import { Tokens } from './session.js';
 
 const API = 'https://api.trakt.tv';
 const AUTH = 'https://auth.trakt.tv/oauth';
@@ -10,8 +11,8 @@ const BATCH = 250;
 const HISTORY = '/sync/history';
 const WRITE_INTERVAL = 1100; // It accepts one write per second.
 
-// Trakt can answer with lists that are up to an hour old. The receipts below cover that, but reloading the page
-// or signing in again loses them, so the time of the last history write (and nothing else) is kept in the browser.
+// Trakt can answer with lists that are up to an hour old. The receipts below cover that, but reloading the page or
+// signing in again loses them, and other tabs never have them, so the time of the last history write is kept in the browser.
 const LAST_COPY = 'watchferry.trakt.lastCopy';
 const LISTS_SETTLE = 2 * 60 * 60 * 1000;
 
@@ -23,16 +24,15 @@ function lastCopy() {
   }
 }
 
-function rememberCopy() {
+function rememberCopy(time) {
   try {
-    globalThis.localStorage?.setItem(LAST_COPY, String(Date.now()));
+    globalThis.localStorage?.setItem(LAST_COPY, String(time));
   } catch {
     // Without storage there is no warning after a reload; the copy itself does not depend on it.
   }
 }
 
 const REFUSALS = {
-  401: 'Your Trakt sign-in is no longer valid. Sign out of Trakt and sign in again.',
   420: 'Your Trakt account has reached its limit',
   423: 'Trakt has locked your account. Its support can help.',
   426: 'Trakt only allows this for VIP accounts',
@@ -45,13 +45,38 @@ export class TraktClient {
    * `unclear` holds views whose request failed without telling whether Trakt processed them.
    */
   #receipts = { sent: new Set(), unknown: new Set(), unclear: new Set(), unconfirmed: 0 };
-  /** When history was last written before this sign-in, which the receipts know nothing about. */
-  #earlierCopy = lastCopy();
+  /** When history was last written by anything else: before this page loaded, or in another tab. The receipts do not cover it. */
+  #otherCopy = lastCopy();
+  #ownCopy = 0;
   #nextWrite = 0;
 
-  constructor(accessToken) {
-    this.accessToken = accessToken;
-    this.user = 'Trakt account';
+  constructor(accessToken, refreshToken = null, user = 'Trakt account') {
+    this.user = user;
+    this.tokens = new Tokens('Trakt', { accessToken, refreshToken }, async (token) =>
+      tokensFrom(
+        await requestJson(`${AUTH}/token`, {
+          method: 'POST',
+          body: { grant_type: 'refresh_token', refresh_token: token, client_id: CLIENT_ID },
+          retries: 0,
+        }),
+      ),
+    );
+  }
+
+  static restore({ accessToken, refreshToken, user }) {
+    return new TraktClient(accessToken, refreshToken, user);
+  }
+
+  /** What `restore` needs to continue this sign-in. */
+  get session() {
+    return { user: this.user, ...this.tokens.current };
+  }
+
+  /** Reads the account's name and limits. Throws `SignInExpired` if Trakt no longer accepts this sign-in. */
+  async verify() {
+    const { data } = await this.#send('/users/settings');
+    this.user = data?.user?.username ?? this.user;
+    this.watchlistLimit = data?.limits?.watchlist?.item_count ?? null;
   }
 
   static async startLink() {
@@ -86,11 +111,9 @@ export class TraktClient {
         continue; // 400 means not approved yet; anything else may pass before the code expires.
       }
       if (signal.aborted) return null;
-      if (!token?.access_token) throw new Error('Trakt did not return a session');
-      const client = new TraktClient(token.access_token);
-      const { data } = await client.#send('/users/settings');
-      client.user = data?.user?.username ?? client.user;
-      client.watchlistLimit = data?.limits?.watchlist?.item_count ?? null;
+      const { accessToken, refreshToken } = tokensFrom(token);
+      const client = new TraktClient(accessToken, refreshToken);
+      await client.verify();
       return client;
     }
     throw new Error('The code expired. Start again to get a new one.');
@@ -98,12 +121,15 @@ export class TraktClient {
 
   async #send(path, options) {
     try {
-      return await request(`${API}${path}`, {
-        headers: { Authorization: `Bearer ${this.accessToken}`, 'trakt-api-version': '2', 'trakt-api-key': CLIENT_ID },
-        timeout: 60000,
-        cache: 'no-store', // Trakt lets browsers keep watched lists for a day.
-        ...options,
-      });
+      // Repeating a request after a 401 is safe even for history: Trakt refused it without carrying it out.
+      return await this.tokens.use((token) =>
+        request(`${API}${path}`, {
+          headers: { Authorization: `Bearer ${token}`, 'trakt-api-version': '2', 'trakt-api-key': CLIENT_ID },
+          timeout: 60000,
+          cache: 'no-store', // Trakt lets browsers keep watched lists for a day.
+          ...options,
+        }),
+      );
     } catch (error) {
       if (REFUSALS[error.status]) error.message = REFUSALS[error.status];
       throw error;
@@ -122,6 +148,12 @@ export class TraktClient {
     }
   }
 
+  /** Notices a copy made by another tab since this one last looked. */
+  #noticeOtherCopy() {
+    const last = lastCopy();
+    if (last !== this.#ownCopy) this.#otherCopy = last;
+  }
+
   async pull() {
     const [watchlist, movies, shows, playback, stats] = await Promise.all([
       this.#all('/users/me/watchlist/movie,show/added'),
@@ -130,7 +162,8 @@ export class TraktClient {
       this.#all('/sync/playback', 'full'),
       this.#send('/users/me/stats').then(({ data }) => data, () => null), // Only used to notice missing history.
     ]);
-    return { watchlist, movies, shows, playback, stats, watchlistLimit: this.watchlistLimit, receipts: this.#receipts, copiedEarlier: Date.now() - this.#earlierCopy < LISTS_SETTLE };
+    this.#noticeOtherCopy();
+    return { watchlist, movies, shows, playback, stats, watchlistLimit: this.watchlistLimit, receipts: this.#receipts, copiedEarlier: Date.now() - this.#otherCopy < LISTS_SETTLE };
   }
 
   /** Each row is `{ key, type, ids, season, episode, watched_at }`. */
@@ -163,7 +196,10 @@ export class TraktClient {
   async #write(path, body) {
     const repeatable = path !== HISTORY;
     await sleep(Math.max(0, this.#nextWrite - Date.now()));
-    if (!repeatable) rememberCopy();
+    if (!repeatable) {
+      this.#noticeOtherCopy();
+      rememberCopy((this.#ownCopy = Date.now()));
+    }
     try {
       const { data } = await this.#send(path, { method: 'POST', body, retries: 5, repeatable, timeout: 120000 });
       return data ?? {};
@@ -173,11 +209,16 @@ export class TraktClient {
   }
 
   async logout() {
-    await requestJson(`${AUTH}/revoke`, { method: 'POST', body: { token: this.accessToken, client_id: CLIENT_ID } });
+    await requestJson(`${AUTH}/revoke`, { method: 'POST', body: { token: this.tokens.current.accessToken, client_id: CLIENT_ID } });
   }
 }
 
 // ------------------------------------------------------------------ Request and response shapes
+
+function tokensFrom(answer) {
+  if (!answer?.access_token) throw new Error('Trakt did not return a session');
+  return { accessToken: answer.access_token, refreshToken: answer.refresh_token ?? null };
+}
 
 function historyBody(rows) {
   const movies = [];

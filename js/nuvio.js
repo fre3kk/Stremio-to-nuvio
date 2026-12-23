@@ -1,4 +1,5 @@
 import { chunk, requestJson, sleep } from './http.js';
+import { Tokens } from './session.js';
 
 export const OFFICIAL_SERVER = 'https://api.nuvio.tv';
 
@@ -24,18 +25,37 @@ const headersFor = (server, token) => ({ apikey: server.key, Authorization: `Bea
 const publicRpc = (server, name, params) =>
   requestJson(`${server.url}/rest/v1/rpc/${name}`, { method: 'POST', headers: headersFor(server), body: params });
 
+function sessionFrom(answer) {
+  if (!answer?.access_token) throw new Error('Nuvio did not return a session');
+  return { accessToken: answer.access_token, refreshToken: answer.refresh_token };
+}
+
+const signedInFrom = (answer) => ({ ...sessionFrom(answer), user: answer.user?.email });
+
 export class NuvioClient {
-  constructor(server, session) {
+  constructor(server, { accessToken, refreshToken, user }) {
     this.server = server;
     this.clientId = `watchferry-${crypto.randomUUID()}`;
-    this.#adopt(session);
+    this.user = user ?? 'Nuvio account';
+    this.tokens = new Tokens('Nuvio', { accessToken, refreshToken }, async (token) =>
+      sessionFrom(
+        await requestJson(`${server.url}/auth/v1/token?grant_type=refresh_token`, {
+          method: 'POST',
+          headers: headersFor(server),
+          body: { refresh_token: token },
+          retries: 0,
+        }),
+      ),
+    );
   }
 
-  #adopt(session) {
-    if (!session?.access_token) throw new Error('Nuvio did not return a session');
-    this.accessToken = session.access_token;
-    this.refreshToken = session.refresh_token;
-    this.user = session.user?.email ?? this.user ?? 'Nuvio account';
+  static restore({ server, ...session }) {
+    return new NuvioClient(server, session);
+  }
+
+  /** What `restore` needs to continue this sign-in. */
+  get session() {
+    return { server: this.server, user: this.user, ...this.tokens.current };
   }
 
   static async login(server, email, password) {
@@ -44,7 +64,7 @@ export class NuvioClient {
       headers: headersFor(server),
       body: { email, password },
     });
-    return new NuvioClient(server, session);
+    return new NuvioClient(server, signedInFrom(session));
   }
 
   static async startLink(server) {
@@ -81,33 +101,16 @@ export class NuvioClient {
           body: { code: link.deviceCode, device_nonce: link.nonce },
           retries: 0,
         });
-        return new NuvioClient(server, session);
+        return new NuvioClient(server, signedInFrom(session));
       }
       if (status !== 'pending') throw new Error('The code expired. Start again to get a new one.');
     }
   }
 
-  async #request(path, options = {}) {
-    const send = () =>
-      requestJson(`${this.server.url}${path}`, { timeout: 60000, ...options, headers: headersFor(this.server, this.accessToken) });
-    try {
-      return await send();
-    } catch (error) {
-      if (error.status !== 401 || !this.refreshToken) throw error;
-    }
-    // Concurrent requests share one refresh: a refresh token can only be spent once.
-    this.refreshing ??= requestJson(`${this.server.url}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST',
-      headers: headersFor(this.server),
-      body: { refresh_token: this.refreshToken },
-      retries: 0,
-    })
-      .then((session) => this.#adopt(session))
-      .finally(() => {
-        this.refreshing = null;
-      });
-    await this.refreshing;
-    return send();
+  #request(path, options = {}) {
+    return this.tokens.use((token) =>
+      requestJson(`${this.server.url}${path}`, { timeout: 60000, ...options, headers: headersFor(this.server, token) }),
+    );
   }
 
   #rpc(name, params = {}) {
