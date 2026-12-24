@@ -25,9 +25,8 @@ const headersFor = (clientId, token) => ({
 /** Reads a whole list. Plex can put fewer items on a page than asked, so the first page sets the pace. */
 async function readAll(read, size) {
   const { Metadata: rows = [], totalSize = rows.length } = await read(0, size);
-  if (!rows.length) return [];
   const starts = [];
-  for (let start = rows.length; start < totalSize; start += rows.length) starts.push(start);
+  for (let start = rows.length; rows.length && start < totalSize; start += rows.length) starts.push(start);
   const pages = await mapLimit(starts, READS_AT_ONCE, async (start) => (await read(start, rows.length)).Metadata ?? []);
   const all = [...rows, ...pages.flat()];
   if (all.length < totalSize) throw new Error('Plex sent an incomplete list. Try again.');

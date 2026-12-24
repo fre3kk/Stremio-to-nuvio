@@ -127,3 +127,12 @@ test('the client reads every page, only the owner’s plays, and falls back to a
   assert.ok(calls.filter(({ pathname }) => pathname.includes('history')).every(({ searchParams }) => searchParams.get('accountID') === '1'));
   await assert.rejects(new PlexClient('token', 'client').pull({ ...server, connections: server.connections.slice(0, 1) }), /could not be reached/);
 });
+
+test('a list that Plex counts but does not send is an error, not an empty list', async (t) => {
+  let container = { totalSize: 42 };
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ MediaContainer: container })));
+  const client = new PlexClient('token', 'client');
+  await assert.rejects(client.pull(null), /incomplete list/);
+  container = { totalSize: 0 };
+  assert.deepEqual((await client.pull(null)).watchlist, []);
+});
