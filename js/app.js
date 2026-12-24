@@ -1,6 +1,7 @@
 import { StremioClient } from './stremio.js';
 import { discoverServer, NuvioClient, OFFICIAL_SERVER } from './nuvio.js';
 import { TraktClient } from './trakt.js';
+import { PlexClient } from './plex.js';
 import { MetaResolver } from './meta.js';
 import { Approval, CATEGORIES, countOf, describeChange, typeLabel } from './changes.js';
 import { applyToNuvio, applyToStremio, applyToTrakt, fetchManifest, planCopy } from './migrate.js';
@@ -9,7 +10,8 @@ import { loadChoices, SavedSession, saveChoices, SignInExpired } from './session
 
 /**
  * `startLink` returns the code to approve, with a `wait(signal)` that resolves once that happened.
- * A service without `login` signs in with a code only.
+ * A service without `login` signs in with a code only, and one without `apply` can only be copied from.
+ * `options` lists what can be picked once signed in, such as profiles; `optionLabel` names it.
  */
 const SERVICES = {
   stremio: {
@@ -46,6 +48,16 @@ const SERVICES = {
     pull: (account) => account.pull(),
     apply: (plan, account, before, report) => applyToTrakt(plan, account, report),
   },
+  plex: {
+    name: 'Plex',
+    restore: PlexClient.restore,
+    note: 'Plex can only be copied from: it would date everything you add as watched today. Your browser may ask to reach devices on your local network. Allow it if your Plex server is at home.',
+    async startLink() {
+      const link = await PlexClient.startLink();
+      return { ...link, wait: (signal) => PlexClient.waitForLink(link, signal) };
+    },
+    pull: (account) => account.pull(state.server?.id ? state.server : null),
+  },
 };
 
 const LABELS = {
@@ -63,6 +75,8 @@ const state = {
   accounts: Object.fromEntries(Object.keys(SERVICES).map((service) => [service, newAccount()])),
   profiles: [],
   profile: null,
+  servers: [], // Plex servers, and last the choice to use none
+  server: null,
   job: null, // { label, done, total, writing }
   review: null, // { resolver, plans: { [target]: plan }, approvals: { [target]: Approval }, detailed }
   backup: true,
@@ -78,10 +92,11 @@ const nameOf = (service) => SERVICES[service].name;
 const targets = () => (state.twoWay ? [state.from, state.to] : [state.to]);
 const sourceFor = (target) => (target === state.to ? state.from : state.to);
 const targetNames = () => targets().map(nameOf).join(' and ');
-/** Trakt has no addons and takes no resume points, so there is nothing to say about them. */
+const canWrite = (service) => Boolean(SERVICES[service].apply);
+/** Trakt and Plex have no addons and Trakt takes no resume points, so there is nothing to say about them. */
 const shownCategories = (target) =>
   CATEGORIES.filter((category) => {
-    if (category === 'addons') return ![state.from, state.to].includes('trakt');
+    if (category === 'addons') return ![state.from, state.to].some((service) => ['trakt', 'plex'].includes(service));
     return category !== 'progress' || target !== 'trakt';
   });
 const client = (service) => state.accounts[service].client;
@@ -115,7 +130,7 @@ function renderDirection() {
   const side = (key, legend) =>
     h('fieldset', { className: 'side' },
       h('legend', {}, legend),
-      Object.entries(SERVICES).map(([service, { name }]) =>
+      Object.entries(SERVICES).filter(([service]) => key === 'from' || canWrite(service)).map(([service, { name }]) =>
         h('label', {},
           h('input', { id: `${key}-${service}`, type: 'radio', name: key, checked: state[key] === service, onchange: () => setSide(key, service) }),
           h('span', {}, name),
@@ -126,18 +141,22 @@ function renderDirection() {
       side('from', 'Copy from'),
       side('to', 'Copy to'),
       h('label', { className: 'check' },
-        h('input', { id: 'two-way', type: 'checkbox', checked: state.twoWay, onchange: (event) => setTwoWay(event.target.checked) }),
-        h('span', {}, 'Copy both ways'),
+        h('input', { id: 'two-way', type: 'checkbox', checked: state.twoWay, disabled: !canWrite(state.from), onchange: (event) => setTwoWay(event.target.checked) }),
+        h('span', {}, 'Copy both ways', !canWrite(state.from) && h('span', { className: 'hint' }, `${nameOf(state.from)} can only be copied from`)),
       ),
     ),
   );
 }
 
-/** Picking the service that is on the other side swaps the two. */
+/** Picking the service that is on the other side swaps the two, unless the old one can only be copied from. */
 function setSide(side, service) {
   const other = side === 'from' ? 'to' : 'from';
-  if (state[other] === service) state[other] = state[side];
+  if (state[other] === service) {
+    const swaps = other === 'from' || canWrite(state[side]);
+    state[other] = swaps ? state[side] : Object.keys(SERVICES).find((name) => name !== service && canWrite(name));
+  }
   state[side] = service;
+  if (!canWrite(state.from)) state.twoWay = false;
   directionChanged(`${side}-${service}`);
 }
 
@@ -155,15 +174,17 @@ function directionChanged(focusId) {
 }
 
 function rememberChoices() {
-  const { from, to, twoWay, profile } = state;
+  const { from, to, twoWay, profile, server } = state;
   // A profile number only means something for the sign-in it was picked in. While Nuvio reconnects, the saved one stands.
   const picked = profile ? { signIn: state.accounts.nuvio.saved.id, index: profile.index } : loadChoices().profile;
-  saveChoices({ from, to, twoWay, profile: picked });
+  const pickedServer = server ? { signIn: state.accounts.plex.saved.id, id: server.id } : loadChoices().server;
+  saveChoices({ from, to, twoWay, profile: picked, server: pickedServer });
 }
 
 function restoreChoices() {
   const { from, to, twoWay } = loadChoices();
-  if (Object.hasOwn(SERVICES, from) && Object.hasOwn(SERVICES, to) && from !== to) Object.assign(state, { from, to, twoWay: twoWay === true });
+  if (!Object.hasOwn(SERVICES, from) || !Object.hasOwn(SERVICES, to) || from === to || !canWrite(to)) return;
+  Object.assign(state, { from, to, twoWay: twoWay === true && canWrite(from) });
 }
 
 // ------------------------------------------------------------------ Accounts
@@ -217,11 +238,24 @@ function signedIn(service, account) {
         state.profiles.map((profile) => h('option', { value: profile.index, selected: profile === state.profile }, profile.name)),
       ),
     );
+  const serverPicker =
+    service === 'plex' &&
+    h('label', { className: 'field' }, 'Server',
+      h('select', {
+        disabled: Boolean(state.job),
+        onchange: (event) => {
+          state.server = state.servers[event.target.selectedIndex];
+          rememberChoices();
+          resetReview();
+        },
+      }, state.servers.map((server) => h('option', { selected: server === state.server }, server.name))),
+    );
   return h(
     'div',
     { className: 'stack' },
     h('p', {}, h('span', { className: 'muted' }, 'Signed in as '), h('span', { className: 'who' }, account.client.user)),
     picker,
+    serverPicker,
     h('label', { className: 'check' },
       h('input', {
         name: 'keep',
@@ -304,8 +338,8 @@ async function signIn(service, connect) {
   try {
     const connected = await connect();
     if (!connected) return;
-    const profiles = service === 'nuvio' ? await connected.profiles() : null;
-    adopt(service, connected, SavedSession.start(service, connected.session), profiles);
+    const picks = await picksOf(service, connected);
+    adopt(service, connected, SavedSession.start(service, connected.session), picks);
     account.link = null;
     announce(`Signed in to ${nameOf(service)}`);
     resetReview();
@@ -318,13 +352,25 @@ async function signIn(service, connect) {
   }
 }
 
-function adopt(service, connected, saved, profiles) {
+/** What can be picked on an account: Nuvio profiles or Plex servers. */
+async function picksOf(service, connected) {
+  if (service === 'nuvio') return connected.profiles();
+  if (service === 'plex') return [...(await connected.servers()), { id: null, name: 'Watchlist only' }];
+  return null;
+}
+
+function adopt(service, connected, saved, picks) {
   if (connected.tokens) connected.tokens.renew = saved.renew;
   Object.assign(state.accounts[service], { client: connected, saved });
-  if (!profiles) return;
-  const { profile } = loadChoices();
-  state.profiles = profiles;
-  state.profile = (profile?.signIn === saved.id && profiles.find(({ index }) => index === profile.index)) || profiles[0];
+  if (!picks) return;
+  const { profile, server } = loadChoices();
+  if (service === 'plex') {
+    state.servers = picks;
+    state.server = (server?.signIn === saved.id && picks.find(({ id }) => id === server.id)) || picks[0];
+  } else {
+    state.profiles = picks;
+    state.profile = (profile?.signIn === saved.id && picks.find(({ index }) => index === profile.index)) || picks[0];
+  }
   rememberChoices();
 }
 
@@ -338,9 +384,9 @@ async function reconnect(service) {
   try {
     const connected = SERVICES[service].restore(saved.data);
     if (connected.tokens) connected.tokens.renew = saved.renew; // Checking it can already renew it.
-    const profiles = service === 'nuvio' ? await connected.profiles() : await connected.verify();
+    const picks = (await picksOf(service, connected)) ?? (await connected.verify());
     if (state.accounts[service] !== account) return; // Signed out while it was being checked.
-    adopt(service, connected, saved, profiles);
+    adopt(service, connected, saved, picks);
     if ([state.from, state.to].includes(service)) resetReview(); // The others can finish during a comparison.
   } catch (error) {
     if (state.accounts[service] !== account) return;
@@ -368,6 +414,7 @@ function followOtherTabs() {
 function disconnect(service, error = null) {
   state.accounts[service] = { ...newAccount(), error };
   if (service === 'nuvio') Object.assign(state, { profiles: [], profile: null });
+  if (service === 'plex') Object.assign(state, { servers: [], server: null });
   resetReview();
   renderAccounts();
 }
@@ -460,8 +507,15 @@ function targetPlan(target, plan) {
     h('h2', {}, !hasChanges(plan) ? `${nameOf(target)} already has everything` : `What ${nameOf(target)} is missing`),
     h('ul', { className: 'rows' }, shownCategories(target).map((category) => categoryRow(target, plan, category))),
     target === 'trakt' && hasChanges(plan) && traktNotes(plan),
+    guessNote(plan),
     skippedView(plan),
   );
+}
+
+/** Points out titles that were found by name only roughly. */
+function guessNote(plan) {
+  const guesses = plan.watched.filter(isGuess).length;
+  return guesses > 0 && h('p', { className: 'muted' }, `${number(guesses)} ${guesses === 1 ? 'title' : 'titles'} deleted from Plex could only be matched roughly, so ${guesses === 1 ? 'it starts' : 'they start'} unticked. In the review, search for “please check” to go through them.`);
 }
 
 function categoryRow(target, plan, category) {
@@ -487,6 +541,7 @@ function categoryRow(target, plan, category) {
 
 function libraryHint(target, plan) {
   if (sourceFor(target) === 'trakt') return 'From your Trakt watchlist';
+  if (sourceFor(target) === 'plex' && target !== 'trakt') return 'From your Plex watchlist';
   if (target !== 'trakt') return null;
   return `To your Trakt watchlist${plan.started ? `, without ${number(plan.started)} you already started or finished` : ''}`;
 }
@@ -676,8 +731,8 @@ async function buildPlans(accounts, resolver) {
 
 /** Metadata addons known to either account help to resolve episode lists. */
 async function findAddons({ stremio, nuvio }) {
-  // Stremio's own addons cover everything it holds, and Trakt needs no more than Nuvio knows.
-  const needed = targets().some((target) => target === 'stremio' || (target === 'nuvio' && sourceFor(target) === 'trakt'));
+  // Stremio's own addons cover everything it holds, and Trakt and Plex need no more than Nuvio knows.
+  const needed = targets().some((target) => target === 'stremio' || (target === 'nuvio' && ['trakt', 'plex'].includes(sourceFor(target))));
   const rows = nuvio && needed ? nuvio.addons : [];
   const found = await mapLimit(rows, 6, async ({ url }) => ({ transportUrl: url, manifest: await fetchManifest(url) }));
   return [...(stremio?.addons ?? []), ...found.filter((addon) => addon.manifest)];
@@ -718,6 +773,8 @@ async function runJob(label, work) {
   }
 }
 
+const isGuess = ({ detail }) => detail.match?.sure === false;
+
 function compare() {
   return runJob('Reading both accounts', async () => {
     state.result = null;
@@ -725,6 +782,8 @@ function compare() {
     const resolver = new MetaResolver(await findAddons(accounts));
     const plans = await buildPlans(accounts, resolver);
     const approvals = Object.fromEntries(targets().map((target) => [target, new Approval(plans[target])]));
+    // What was found by name without being certain has to be ticked by hand.
+    for (const target of targets()) approvals[target].set('watched', plans[target].watched.filter(isGuess), false);
     for (const target of targets()) if (plans[target].caution) approvals[target].set('watched', plans[target].watched, false);
     state.review = { resolver, plans, approvals, detailed: false };
   });

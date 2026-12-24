@@ -99,6 +99,13 @@ function formatPoint({ season, episode, position, duration }) {
   return `${where}${formatPosition(position)}${duration ? ` of ${formatPosition(duration)}` : ''}`;
 }
 
+/** How a title that was deleted from Plex was found again. */
+function formatMatch({ from, name, year, sure }) {
+  const names = from.map((title) => `“${title}”`).join(' and ');
+  const match = `“${name}”${year ? ` (${year})` : ''}`;
+  return sure ? `No longer on Plex; ${names} was found as ${match}` : `Please check: no longer on Plex, and ${names} is probably ${match}`;
+}
+
 /** What a change does, as one short line per effect. */
 export function describeChange(category, { detail }) {
   switch (category) {
@@ -112,6 +119,7 @@ export function describeChange(category, { detail }) {
       if (undated && !detail.time) lines.push('Marked as watched without a date, as it is not known');
       else if (episodes) lines.push(`Last watched ${formatDate(detail.time)}${undated ? ` · ${undated} without a known date` : ''}`);
       else lines.push(`Marked as watched on ${formatDate(detail.time)}`);
+      if (detail.match) lines.push(formatMatch(detail.match));
       if (detail.unlists) lines.push('Trakt then takes it off your watchlist');
       if (detail.clears) lines.push(`Clears the older resume point, ${formatPoint(detail.clears)}`);
       return lines;

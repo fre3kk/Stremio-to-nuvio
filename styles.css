@@ -10,6 +10,7 @@
   --stremio: #6d4fd8;
   --nuvio: #c2571a;
   --trakt: #b0246f;
+  --plex: #8a6100;
   --danger: #a92a2a;
   --danger-soft: #fbe6e4;
   font: 16px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
@@ -30,6 +31,7 @@
     --stremio: #a893ff;
     --nuvio: #f29a63;
     --trakt: #f284bb;
+    --plex: #ebaf00;
     --danger: #ff9d94;
     --danger-soft: #3d1f1d;
   }
@@ -70,6 +72,7 @@ input[type='radio'] { width: 1.15rem; height: 1.15rem; margin: 0; accent-color: 
 .stremio { --brand: var(--stremio); }
 .nuvio { --brand: var(--nuvio); }
 .trakt { --brand: var(--trakt); }
+.plex { --brand: var(--plex); }
 .account .role { color: var(--muted); font-size: 0.875rem; }
 .account h2 { color: var(--brand); }
 .arrow { align-self: center; justify-self: center; width: 2.5rem; text-align: center; font-size: 1.75rem; line-height: 1; color: var(--accent); }

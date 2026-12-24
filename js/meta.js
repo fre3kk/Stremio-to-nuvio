@@ -29,15 +29,24 @@ export class MetaResolver {
   #fetch(addon, type, id) {
     const [base, query] = addon.transportUrl.split('?');
     const root = base.replace(/\/manifest\.json$/, '');
-    const url = `${root}/meta/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json${query ? `?${query}` : ''}`;
+    return this.#cached(`${root}/meta/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json${query ? `?${query}` : ''}`, 'meta');
+  }
+
+  #cached(url, field) {
     if (!this.cache.has(url)) {
       const lookup = requestJson(url, { timeout: 15000, retries: 1 }).then(
-        (data) => data?.meta ?? null,
+        (data) => data?.[field] ?? null,
         () => null,
       );
       this.cache.set(url, lookup);
     }
     return this.cache.get(url);
+  }
+
+  /** Titles that Cinemeta finds under a name in any language, best first, or null if it did not answer. */
+  search(type, name) {
+    const root = CINEMETA.transportUrl.replace(/\/manifest\.json$/, '');
+    return this.#cached(`${root}/catalog/${type}/top/search=${encodeURIComponent(name)}.json`, 'metas');
   }
 
   /** First metadata that satisfies `accept`, or null. */
