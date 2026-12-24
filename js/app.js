@@ -5,6 +5,7 @@ import { MetaResolver } from './meta.js';
 import { Approval, CATEGORIES, countOf, describeChange, typeLabel } from './changes.js';
 import { applyToNuvio, applyToStremio, applyToTrakt, fetchManifest, planCopy } from './migrate.js';
 import { mapLimit } from './http.js';
+import { loadChoices, SavedSession, saveChoices, SignInExpired } from './session.js';
 
 /**
  * `startLink` returns the code to approve, with a `wait(signal)` that resolves once that happened.
@@ -13,6 +14,7 @@ import { mapLimit } from './http.js';
 const SERVICES = {
   stremio: {
     name: 'Stremio',
+    restore: StremioClient.restore,
     login: (email, password) => StremioClient.login(email, password),
     async startLink() {
       const link = await StremioClient.startLink();
@@ -23,6 +25,7 @@ const SERVICES = {
   },
   nuvio: {
     name: 'Nuvio',
+    restore: NuvioClient.restore,
     login: async (email, password, server) => NuvioClient.login(await discoverServer(server), email, password),
     async startLink(address) {
       const server = await discoverServer(address);
@@ -34,6 +37,7 @@ const SERVICES = {
   },
   trakt: {
     name: 'Trakt',
+    restore: TraktClient.restore,
     note: 'Trakt support is in testing, so for now only people invited to the test can sign in.',
     async startLink() {
       const link = await TraktClient.startLink();
@@ -51,7 +55,7 @@ const LABELS = {
   addons: ['Addons', 'Including the configuration in their address'],
 };
 
-// Sessions live in this object only. Browser storage holds nothing but the time of the last copy to Trakt (see trakt.js).
+// Sign-ins and choices are also saved in the browser (see session.js), and so is the time of the last copy to Trakt (see trakt.js).
 const state = {
   from: 'stremio',
   to: 'nuvio',
@@ -67,7 +71,7 @@ const state = {
 };
 
 function newAccount() {
-  return { client: null, busy: false, link: null, error: null };
+  return { client: null, saved: null, busy: false, link: null, error: null };
 }
 
 const nameOf = (service) => SERVICES[service].name;
@@ -143,10 +147,23 @@ function setTwoWay(twoWay) {
 }
 
 function directionChanged(focusId) {
+  rememberChoices();
   renderDirection();
   document.getElementById(focusId).focus();
   resetReview();
   renderAccounts();
+}
+
+function rememberChoices() {
+  const { from, to, twoWay, profile } = state;
+  // A profile number only means something for the sign-in it was picked in. While Nuvio reconnects, the saved one stands.
+  const picked = profile ? { signIn: state.accounts.nuvio.saved.id, index: profile.index } : loadChoices().profile;
+  saveChoices({ from, to, twoWay, profile: picked });
+}
+
+function restoreChoices() {
+  const { from, to, twoWay } = loadChoices();
+  if (Object.hasOwn(SERVICES, from) && Object.hasOwn(SERVICES, to) && from !== to) Object.assign(state, { from, to, twoWay: twoWay === true });
 }
 
 // ------------------------------------------------------------------ Accounts
@@ -174,6 +191,7 @@ function accountCard(service) {
   const account = state.accounts[service];
   let body;
   if (account.client) body = signedIn(service, account);
+  else if (account.saved) body = reconnecting(service, account);
   else if (account.link) body = linking(service, account);
   else body = signInForm(service, account);
   return h('div', { className: `panel account ${service}` }, h('div', {}, h('p', { className: 'role' }, role), h('h2', {}, nameOf(service))), body);
@@ -192,6 +210,7 @@ function signedIn(service, account) {
           disabled: Boolean(state.job),
           onchange: (event) => {
             state.profile = state.profiles.find((profile) => profile.index === Number(event.target.value));
+            rememberChoices();
             resetReview();
           },
         },
@@ -203,7 +222,29 @@ function signedIn(service, account) {
     { className: 'stack' },
     h('p', {}, h('span', { className: 'muted' }, 'Signed in as '), h('span', { className: 'who' }, account.client.user)),
     picker,
+    h('label', { className: 'check' },
+      h('input', {
+        name: 'keep',
+        type: 'checkbox',
+        checked: account.saved.kept,
+        onchange: (event) => {
+          account.saved.keep(event.target.checked);
+          event.target.checked = account.saved.kept; // The browser can refuse to store it.
+        },
+      }),
+      h('span', {}, 'Stay signed in on this device', h('span', { className: 'hint' }, 'Otherwise you are signed out when you close this tab. Leave it off on a shared computer.')),
+    ),
     button('Sign out', () => signOut(service), { className: 'link', disabled: Boolean(state.job) }),
+  );
+}
+
+/** A saved sign-in that is being checked, or could not be. */
+function reconnecting(service, account) {
+  return h(
+    'div',
+    { className: 'stack' },
+    account.busy ? h('p', { className: 'muted' }, 'Reconnecting…') : [errorBox(account.error), button('Try again', () => reconnect(service), { className: 'primary' })],
+    button('Sign out', () => signOut(service), { className: 'link' }),
   );
 }
 
@@ -263,11 +304,8 @@ async function signIn(service, connect) {
   try {
     const connected = await connect();
     if (!connected) return;
-    if (service === 'nuvio') {
-      state.profiles = await connected.profiles();
-      state.profile = state.profiles[0];
-    }
-    account.client = connected;
+    const profiles = service === 'nuvio' ? await connected.profiles() : null;
+    adopt(service, connected, SavedSession.start(service, connected.session), profiles);
     account.link = null;
     announce(`Signed in to ${nameOf(service)}`);
     resetReview();
@@ -278,6 +316,60 @@ async function signIn(service, connect) {
     account.busy = false;
     renderAccounts();
   }
+}
+
+function adopt(service, connected, saved, profiles) {
+  if (connected.tokens) connected.tokens.renew = saved.renew;
+  Object.assign(state.accounts[service], { client: connected, saved });
+  if (!profiles) return;
+  const { profile } = loadChoices();
+  state.profiles = profiles;
+  state.profile = (profile?.signIn === saved.id && profiles.find(({ index }) => index === profile.index)) || profiles[0];
+  rememberChoices();
+}
+
+/** Continues the sign-in that was saved before the page was refreshed, if there is one. */
+async function reconnect(service) {
+  const saved = SavedSession.load(service);
+  if (!saved) return;
+  const account = { ...newAccount(), saved, busy: true };
+  state.accounts[service] = account;
+  renderAccounts();
+  try {
+    const connected = SERVICES[service].restore(saved.data);
+    if (connected.tokens) connected.tokens.renew = saved.renew; // Checking it can already renew it.
+    const profiles = service === 'nuvio' ? await connected.profiles() : await connected.verify();
+    if (state.accounts[service] !== account) return; // Signed out while it was being checked.
+    adopt(service, connected, saved, profiles);
+    if ([state.from, state.to].includes(service)) resetReview(); // The others can finish during a comparison.
+  } catch (error) {
+    if (state.accounts[service] !== account) return;
+    account.error = messageOf(error);
+    if (error instanceof SignInExpired) {
+      saved.forget();
+      account.saved = null;
+      account.error = `Your ${nameOf(service)} sign-in has expired. Sign in again.`;
+    }
+  } finally {
+    account.busy = false;
+    renderAccounts();
+  }
+}
+
+/** A sign-in kept on the device ends in every tab at once. */
+function followOtherTabs() {
+  if (state.job) return; // Looked at again when the job is done.
+  for (const [service, { saved }] of Object.entries(state.accounts)) {
+    if (saved?.withdrawn) disconnect(service, `${nameOf(service)} was disconnected in another tab.`);
+  }
+  renderAccounts(); // Another copy of this tab can have ticked or unticked the box.
+}
+
+function disconnect(service, error = null) {
+  state.accounts[service] = { ...newAccount(), error };
+  if (service === 'nuvio') Object.assign(state, { profiles: [], profile: null });
+  resetReview();
+  renderAccounts();
 }
 
 function startLink(service, server) {
@@ -299,11 +391,11 @@ function startLink(service, server) {
 }
 
 function signOut(service) {
-  client(service)?.logout().catch(() => {}); // Best effort: the session is dropped here either way.
-  state.accounts[service] = newAccount();
-  if (service === 'nuvio') Object.assign(state, { profiles: [], profile: null });
-  resetReview();
-  renderAccounts();
+  const { client: connected, saved } = state.accounts[service];
+  // Best effort: the session is dropped here either way.
+  (connected ?? SERVICES[service].restore(saved.data)).logout().catch(() => {});
+  saved.forget();
+  disconnect(service);
 }
 
 // ------------------------------------------------------------------ Review
@@ -622,6 +714,7 @@ async function runJob(label, work) {
     renderDirection();
     renderAccounts();
     renderReview();
+    followOtherTabs();
   }
 }
 
@@ -639,13 +732,16 @@ function compare() {
 
 function copy() {
   return runJob('Checking for recent changes', async () => {
-    const { resolver, approvals } = state.review;
+    const { resolver, approvals, plans: compared } = state.review;
     // Read again so anything watched since the comparison is respected, then keep only what was reviewed.
     const accounts = await pullBoth();
     const plans = await buildPlans(accounts, resolver);
     let changed = 0;
     for (const target of targets()) {
       const reviewed = approvals[target].filter(plans[target]);
+      if (plans[target].caution && !compared[target].caution && reviewed.plan.watched.length) {
+        throw new Error(`Nothing was copied. ${plans[target].caution} Compare again to review them.`);
+      }
       plans[target] = reviewed.plan;
       changed += reviewed.changed;
     }
@@ -696,6 +792,12 @@ window.addEventListener('beforeunload', (event) => {
   if (state.job?.writing) event.preventDefault();
 });
 
+window.addEventListener('storage', ({ key }) => {
+  if (key === null || key.startsWith('watchferry.session.')) followOtherTabs(); // Null means that everything was cleared.
+});
+
+restoreChoices();
 renderDirection();
 renderAccounts();
 renderReview();
+for (const service of Object.keys(SERVICES)) reconnect(service);
