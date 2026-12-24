@@ -71,29 +71,45 @@ export class SavedSession {
   static load(service) {
     for (const area of [TAB, DEVICE]) {
       const record = read(area, keyOf(service));
-      if (record?.id && record.data) return new SavedSession(service, area, record);
+      if (!record?.id || !record.data) continue;
+      const saved = new SavedSession(service, area, record);
+      saved.data = saved.#stored() ?? saved.data; // The device can have newer tokens.
+      return saved;
     }
     return null;
   }
 
+  /**
+   * Duplicating a tab copies its sign-ins, also ones that another copy keeps on the device later. The record on the
+   * device then counts for all of them, or signing out here would leave it behind.
+   */
+  #followDevice() {
+    if (this.#area !== TAB || read(DEVICE, this.#key)?.id !== this.id) return;
+    remove(TAB, this.#key);
+    this.#area = DEVICE;
+  }
+
   #stored() {
+    this.#followDevice();
     const record = read(this.#area, this.#key);
     return record?.id === this.id ? record.data : null;
   }
 
   /** Whether it stays on the device after the tab closes. */
   get kept() {
+    this.#followDevice();
     return this.#area === DEVICE;
   }
 
   /** Moves the sign-in. Other tabs that use it from the device are signed out when it leaves there. */
   keep(kept) {
     const area = kept ? DEVICE : TAB;
-    if (area === this.#area) return;
     const data = this.#stored() ?? this.data;
+    const old = this.#area;
+    if (area === old) return;
     const moved = write(area, this.#key, { id: this.id, data });
     if (kept && !moved) return; // Better to have it in the tab than nowhere.
-    this.forget();
+    if (read(old, this.#key)?.id === this.id) remove(old, this.#key);
     this.#area = area;
   }
 

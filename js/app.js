@@ -356,12 +356,13 @@ async function reconnect(service) {
   }
 }
 
-/** Follows other tabs: a sign-in kept on the device ends everywhere at once. */
-function dropWithdrawn() {
+/** A sign-in kept on the device ends in every tab at once. */
+function followOtherTabs() {
   if (state.job) return; // Looked at again when the job is done.
   for (const [service, { saved }] of Object.entries(state.accounts)) {
     if (saved?.withdrawn) disconnect(service, `${nameOf(service)} was disconnected in another tab.`);
   }
+  renderAccounts(); // Another copy of this tab can have ticked or unticked the box.
 }
 
 function disconnect(service, error = null) {
@@ -713,7 +714,7 @@ async function runJob(label, work) {
     renderDirection();
     renderAccounts();
     renderReview();
-    dropWithdrawn();
+    followOtherTabs();
   }
 }
 
@@ -791,7 +792,9 @@ window.addEventListener('beforeunload', (event) => {
   if (state.job?.writing) event.preventDefault();
 });
 
-window.addEventListener('storage', dropWithdrawn);
+window.addEventListener('storage', ({ key }) => {
+  if (key === null || key.startsWith('watchferry.session.')) followOtherTabs(); // Null means that everything was cleared.
+});
 
 restoreChoices();
 renderDirection();

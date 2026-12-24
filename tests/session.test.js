@@ -24,8 +24,8 @@ function browser(t) {
     show();
     return show;
   };
-  openTab();
-  return { device, openTab, set };
+  const first = openTab();
+  return { device, openTab, first, set };
 }
 
 /** Answers every request with `answer({ url, body, token })`, as `{ status, data }`. */
@@ -85,6 +85,41 @@ test('a sign-in survives a refresh, but reaches other tabs only when it is kept'
   second.forget();
   assert.equal(SavedSession.load('stremio'), null);
   assert.notEqual(first.id, second.id);
+});
+
+for (const [action, end] of [['signing out', (saved) => saved.forget()], ['unticking the box', (saved) => saved.keep(false)]]) {
+  test(`${action} in a duplicated tab also ends the sign-in that was kept on the device`, (t) => {
+    const { device, openTab, first } = browser(t);
+    const original = SavedSession.start('stremio', { authKey: 'key' });
+    const copied = [...sessionStorage.map];
+    const duplicate = openTab();
+    copied.forEach(([key, value]) => sessionStorage.setItem(key, value));
+    const live = SavedSession.load('stremio');
+    assert.equal(live.kept, false);
+    first();
+    original.keep(true);
+
+    duplicate();
+    assert.equal(live.kept, true);
+    copied.forEach(([key, value]) => sessionStorage.setItem(key, value));
+    const reloaded = SavedSession.load('stremio');
+    assert.deepEqual([reloaded.kept, sessionStorage.map.size], [true, 0]);
+    end(live);
+    assert.deepEqual([device.map.size, original.withdrawn, reloaded.withdrawn], [0, true, true]);
+  });
+}
+
+test('a duplicated tab uses the tokens of the kept sign-in', async (t) => {
+  const { openTab } = browser(t);
+  const server = nuvioServer(t);
+  const original = SavedSession.start('nuvio', { server: SERVER, user: 'me', accessToken: 'old', refreshToken: 'r1' });
+  const copied = new Map(sessionStorage.map);
+  original.keep(true);
+  await restoreNuvio().profiles();
+  openTab();
+  for (const [key, value] of copied) sessionStorage.setItem(key, value);
+  await restoreNuvio().profiles();
+  assert.equal(server.renewals, 1);
 });
 
 test('an expired Nuvio sign-in is renewed once and the new tokens are saved', async (t) => {
